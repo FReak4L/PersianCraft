@@ -48,12 +48,12 @@
       "anchor": "bottom_left",
       "rect": {
         "x": 64,
-        "y": 1160,
+        "y": 960,
         "width": 780,
         "height": 140
       },
       "margin_x": 64,
-      "margin_y": 560,
+      "margin_y": 780,
       "opacity": 0.96,
       "safe_zone_policy": "strict",
       "animation_preset": "slide_up_fade",
@@ -99,14 +99,14 @@
       "plugin_id": "sponsor_ad_overlay",
       "enabled": true,
       "z_index": 80,
-      "anchor": "top_left",
+      "anchor": "top_right",
       "rect": {
-        "x": 64,
+        "x": 660,
         "y": 260,
         "width": 220,
         "height": 260
       },
-      "margin_x": 64,
+      "margin_x": 200,
       "margin_y": 260,
       "opacity": 0.96,
       "safe_zone_policy": "strict",

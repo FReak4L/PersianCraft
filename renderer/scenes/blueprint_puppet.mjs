@@ -386,7 +386,7 @@ export function renderScene(ctx, sceneHostEl, state) {
           ];
 
     const actorAnchors = Object.create(null);
-    const actorReports = [];
+    const evaluatedActors = [];
 
     for (let i = 0; i < rawActors.length; i += 1) {
       const aCfg = safePlainObject(rawActors[i]);
@@ -428,33 +428,64 @@ export function renderScene(ctx, sceneHostEl, state) {
         seed: seed + i * 17,
       });
 
-      const metrics = renderStudioActor(ctx, {
-        actorCfg: aCfg,
+      const rawZ = aCfg.z_depth;
+      const zOrder =
+        rawZ !== undefined && rawZ !== null && Number.isFinite(Number(rawZ))
+          ? Number(rawZ)
+          : evalPose.hasExplicitY
+            ? evalPose.yNorm
+            : 0.72;
+
+      evaluatedActors.push({
+        origIndex: i,
+        aCfg,
+        aId,
+        aSpeaker,
+        aMouth,
+        aActing,
         evalPose,
+        zOrder,
+      });
+    }
+
+    // Painter's algorithm (back-to-front by z_depth / yNorm, preserving authoring order on ties)
+    const drawQueue = [...evaluatedActors].sort(
+      (a, b) => a.zOrder - b.zOrder || a.origIndex - b.origIndex,
+    );
+    const drawOrderIds = [];
+    const reportsByOrigIndex = Array.from({ length: evaluatedActors.length });
+
+    for (const item of drawQueue) {
+      const metrics = renderStudioActor(ctx, {
+        actorCfg: item.aCfg,
+        evalPose: item.evalPose,
         width,
         height,
         floorY,
         scale,
-        mouthPose: aMouth,
-        acting: aActing,
+        mouthPose: item.aMouth,
+        acting: item.aActing,
         bundleClockMs,
-        seed: seed + i * 17,
+        seed: seed + item.origIndex * 17,
         isDarkBg,
       });
-      actorAnchors[aId] = metrics;
-      if (i === 0) {
+      drawOrderIds.push(item.aId);
+      actorAnchors[item.aId] = metrics;
+      if (item.origIndex === 0) {
         actorAnchors.__default = metrics;
       }
-      actorReports.push({
-        id: aId,
-        speakerId: aSpeaker,
-        pose: evalPose.poseName,
-        emotion: evalPose.emotion,
-        viseme: aMouth.viseme,
+      reportsByOrigIndex[item.origIndex] = {
+        id: item.aId,
+        speakerId: item.aSpeaker,
+        pose: item.evalPose.poseName,
+        emotion: item.evalPose.emotion,
+        viseme: item.aMouth.viseme,
+        zOrder: Number(item.zOrder.toFixed(4)),
         footY: Number(metrics.footY.toFixed(2)),
         headRadius: Number(metrics.headRadius.toFixed(2)),
-      });
+      };
     }
+    const actorReports = reportsByOrigIndex;
 
     const fgPlateInfo = renderEnvironmentForeground(ctx, {
       envType,
@@ -479,6 +510,7 @@ export function renderScene(ctx, sceneHostEl, state) {
       fgPlateUrl: fgPlateInfo.fgPlateUrl,
       puppetEnabled: true,
       actorCount: actorReports.length,
+      drawOrder: drawOrderIds,
       actors: actorReports,
       floorY: Number(floorY.toFixed(2)),
       scale,

@@ -8,7 +8,7 @@
  */
 
 import { evaluateDiscreteTrack, evaluateScalarTrack } from "./keyframes.mjs";
-import { DEPTH_PLANES, computeParallaxOffset } from "./proj3d.mjs";
+import { DEPTH_PLANES, computeRelativeParallaxShift } from "./proj3d.mjs";
 import { LIMITS, finiteClamp, safePlainObject, safeString, sanitizeCssColor, sanitizeText } from "./safe_props.mjs";
 
 export const SUPPORTED_ENVIRONMENTS = Object.freeze([
@@ -22,8 +22,216 @@ export const SUPPORTED_ENVIRONMENTS = Object.freeze([
 ]);
 
 const RTL_CHAR_RE = /[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]/;
+/** @type {Map<string, { img: HTMLImageElement, bytes: number }>} */
 const _plateImageCache = new Map();
-const MAX_PLATE_CACHE = 16;
+let _plateCacheTotalBytes = 0;
+export const MAX_PLATE_CACHE_ENTRIES = 8;
+export const MAX_PLATE_CACHE_BYTES = 96 * 1024 * 1024;
+export const MAX_PLATE_DIM = 4096;
+export const MAX_PLATE_PIXELS = 16_777_216;
+const DEFAULT_UNLOADED_PLATE_BYTES = 4 * 1024 * 1024;
+
+function estimatePlateBytes(img) {
+  const nw = Number(img?.naturalWidth || 0);
+  const nh = Number(img?.naturalHeight || 0);
+  if (nw > 0 && nh > 0) {
+    return nw * nh * 4;
+  }
+  return DEFAULT_UNLOADED_PLATE_BYTES;
+}
+
+function isPlateWithinPixelBudget(img) {
+  const nw = Number(img?.naturalWidth || 0);
+  const nh = Number(img?.naturalHeight || 0);
+  if (!(nw > 0) || !(nh > 0)) return false;
+  return nw <= MAX_PLATE_DIM && nh <= MAX_PLATE_DIM && nw * nh <= MAX_PLATE_PIXELS;
+}
+
+function evictPlateCacheEntry(url) {
+  const entry = _plateImageCache.get(url);
+  if (!entry) return;
+  _plateImageCache.delete(url);
+  _plateCacheTotalBytes = Math.max(0, _plateCacheTotalBytes - entry.bytes);
+  try {
+    if (entry.img && typeof entry.img === "object") {
+      entry.img.src = "";
+    }
+  } catch {
+    // Ignore mock Image objects with read-only src
+  }
+}
+
+function enforcePlateCacheBudget() {
+  while (
+    _plateImageCache.size > MAX_PLATE_CACHE_ENTRIES ||
+    (_plateCacheTotalBytes > MAX_PLATE_CACHE_BYTES && _plateImageCache.size > 1)
+  ) {
+    const oldest = _plateImageCache.keys().next().value;
+    if (oldest === undefined) break;
+    evictPlateCacheEntry(oldest);
+  }
+}
+
+function touchPlateCacheEntry(url, img) {
+  const existing = _plateImageCache.get(url);
+  if (existing) {
+    _plateImageCache.delete(url);
+    _plateCacheTotalBytes = Math.max(0, _plateCacheTotalBytes - existing.bytes);
+  }
+  const bytes = estimatePlateBytes(img);
+  _plateImageCache.set(url, { img, bytes });
+  _plateCacheTotalBytes += bytes;
+  enforcePlateCacheBudget();
+}
+
+/**
+ * Release all cached plate images (called on `__PERSIANCRAFT_LOAD__` to prevent cross-bundle RAM growth).
+ */
+export function invalidatePlateImageCache() {
+  for (const url of Array.from(_plateImageCache.keys())) {
+    evictPlateCacheEntry(url);
+  }
+  _plateCacheTotalBytes = 0;
+}
+
+/**
+ * Inspect byte-bounded LRU plate cache state (for telemetry and unit tests).
+ * @returns {{ entries: number, totalBytes: number, urls: string[] }}
+ */
+export function getPlateCacheStats() {
+  return {
+    entries: _plateImageCache.size,
+    totalBytes: _plateCacheTotalBytes,
+    urls: Array.from(_plateImageCache.keys()),
+  };
+}
+
+/**
+ * Collect unique allowlisted `/assets/...` plate/image URLs declared across a bundle's beats.
+ * @param {object} bundle
+ * @param {unknown} [bundleAssets=null]
+ * @returns {string[]}
+ */
+export function collectBundlePlateUrls(bundle, bundleAssets = null) {
+  const urls = new Set();
+  const safeBundle = safePlainObject(bundle);
+  const assets = bundleAssets ?? safeBundle.assets ?? null;
+  const beats = Array.isArray(safeBundle.beats)
+    ? safeBundle.beats
+    : Array.isArray(safeBundle.scenes)
+      ? safeBundle.scenes
+      : [];
+  const addCandidate = (raw) => {
+    const safeUrl = sanitizePlateAssetUrl(raw, assets);
+    if (safeUrl) urls.add(safeUrl);
+  };
+  const topKeys = [
+    "bg_plate",
+    "mid_plate",
+    "fg_plate",
+    "background_url",
+    "bg_url",
+    "cutout_url",
+    "subject_url",
+    "image_url",
+    "product_url",
+  ];
+  for (const beat of beats) {
+    if (!beat || typeof beat !== "object") continue;
+    const props = safePlainObject(beat.props ?? beat.scene_props);
+    for (const k of topKeys) {
+      if (typeof props[k] === "string") addCandidate(props[k]);
+    }
+    for (const containerKey of ["environment_props", "env_props"]) {
+      const envObj = props[containerKey];
+      if (envObj && typeof envObj === "object" && !Array.isArray(envObj)) {
+        for (const pk of ["bg_plate", "mid_plate", "fg_plate"]) {
+          if (typeof envObj[pk] === "string") addCandidate(envObj[pk]);
+        }
+      }
+    }
+    if (Array.isArray(props.panels)) {
+      for (const panel of props.panels.slice(0, 12)) {
+        if (panel && typeof panel === "object" && typeof panel.image_url === "string") {
+          addCandidate(panel.image_url);
+        }
+      }
+    }
+  }
+  return Array.from(urls).slice(0, MAX_PLATE_CACHE_ENTRIES);
+}
+
+/**
+ * Deterministically preload and `img.decode()` allowlisted bundle plates BEFORE frame 0 capture.
+ * Uses pure browser `Image.decode()` with `load`/`error` fallback (zero `setTimeout` polling).
+ *
+ * @param {object} bundle
+ * @param {unknown} [bundleAssets=null]
+ * @returns {Promise<{ preloaded: number, failed: number, rejectedOversized: number, urls: string[] }>}
+ */
+export async function preloadBundlePlates(bundle, bundleAssets = null) {
+  const urls = collectBundlePlateUrls(bundle, bundleAssets);
+  if (urls.length === 0 || typeof Image !== "function") {
+    return { preloaded: 0, failed: 0, rejectedOversized: 0, urls };
+  }
+  let preloaded = 0;
+  let failed = 0;
+  let rejectedOversized = 0;
+
+  await Promise.all(
+    urls.map(async (url) => {
+      const existing = _plateImageCache.get(url);
+      if (existing && existing.img.complete && isPlateWithinPixelBudget(existing.img)) {
+        touchPlateCacheEntry(url, existing.img);
+        preloaded += 1;
+        return;
+      }
+      const img = new Image();
+      try {
+        img.decoding = "sync";
+      } catch {
+        // Ignore read-only decoding property in mocks
+      }
+      const waitLoad = new Promise((resolve) => {
+        if (typeof img.addEventListener === "function") {
+          img.addEventListener("load", () => resolve(true), { once: true });
+          img.addEventListener("error", () => resolve(false), { once: true });
+        } else {
+          resolve(Boolean(img.complete));
+        }
+      });
+      img.src = url;
+      let loadedOk = false;
+      if (typeof img.decode === "function") {
+        try {
+          await img.decode();
+          loadedOk = true;
+        } catch {
+          loadedOk = Boolean(img.complete && img.naturalWidth > 0);
+        }
+      } else {
+        loadedOk = await waitLoad;
+      }
+      if (!loadedOk || !(img.naturalWidth > 0) || !(img.naturalHeight > 0)) {
+        failed += 1;
+        return;
+      }
+      if (!isPlateWithinPixelBudget(img)) {
+        try {
+          img.src = "";
+        } catch {
+          // Ignore mock teardown error
+        }
+        rejectedOversized += 1;
+        return;
+      }
+      touchPlateCacheEntry(url, img);
+      preloaded += 1;
+    }),
+  );
+
+  return { preloaded, failed, rejectedOversized, urls };
+}
 
 /**
  * Draw Canvas2D text with automatic LTR/RTL `ctx.direction` so Latin/numeric strings
@@ -131,17 +339,22 @@ function drawAllowlistedPlate(ctx, url, w, h, shift, overscan = 1.08) {
   if (!url || typeof Image !== "function" || typeof ctx.drawImage !== "function") {
     return false;
   }
-  let img = _plateImageCache.get(url);
-  if (!img) {
-    if (_plateImageCache.size >= MAX_PLATE_CACHE) {
-      const oldest = _plateImageCache.keys().next().value;
-      if (oldest !== undefined) _plateImageCache.delete(oldest);
-    }
-    img = new Image();
+  let entry = _plateImageCache.get(url);
+  if (!entry) {
+    const img = new Image();
     img.src = url;
-    _plateImageCache.set(url, img);
+    touchPlateCacheEntry(url, img);
+    entry = _plateImageCache.get(url);
+  } else {
+    touchPlateCacheEntry(url, entry.img);
+    entry = _plateImageCache.get(url);
   }
-  if (!img.complete || !(img.naturalWidth > 0) || !(img.naturalHeight > 0)) {
+  const img = entry?.img;
+  if (!img || !img.complete || !(img.naturalWidth > 0) || !(img.naturalHeight > 0)) {
+    return false;
+  }
+  if (!isPlateWithinPixelBudget(img)) {
+    evictPlateCacheEntry(url);
     return false;
   }
   const targetW = w * overscan;
@@ -710,7 +923,7 @@ export function renderEnvironmentBackground(ctx, opts) {
   const h = opts.height;
   const floorY = opts.floorY;
   const scale = opts.scale;
-  const bgShift = computeParallaxOffset(opts.camera || {}, DEPTH_PLANES.BACKGROUND);
+  const bgShift = computeRelativeParallaxShift(opts.camera || {}, DEPTH_PLANES.BACKGROUND);
 
   const bgPlateUrl = sanitizePlateAssetUrl(envCfg.bg_plate, opts?.bundleAssets ?? null);
   const bgPlateDrawn = bgPlateUrl ? drawAllowlistedPlate(ctx, bgPlateUrl, w, h, bgShift, 1.08) : false;
@@ -760,7 +973,7 @@ export function renderEnvironmentForeground(ctx, opts) {
     );
   }
   const fgPlateUrl = sanitizePlateAssetUrl(envCfg.fg_plate, opts?.bundleAssets ?? null);
-  const fgShift = computeParallaxOffset(opts?.camera || {}, DEPTH_PLANES.FOREGROUND);
+  const fgShift = computeRelativeParallaxShift(opts?.camera || {}, DEPTH_PLANES.FOREGROUND);
   const fgPlateDrawn = fgPlateUrl
     ? drawAllowlistedPlate(ctx, fgPlateUrl, opts.width, opts.height, fgShift, 1.04)
     : false;

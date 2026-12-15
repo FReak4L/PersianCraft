@@ -63,6 +63,118 @@ const MAX_CONTACT_SHEET_DIM = 6;
 const MAX_CONTACT_SHEET_TILES = 24;
 const CONTACT_SHEET_TILE_WIDTH = 360;
 export const MAX_TRANSPARENT_FFMPEG_PIXELS = 16_000_000;
+export const MAX_ASSET_BYTES = 25 * 1024 * 1024;
+export const MAX_IMAGE_DIM = 4096;
+export const MAX_IMAGE_PIXELS = 16_777_216;
+export const MAX_TOTAL_DURATION_MS = 1_800_000;
+export const MAX_FRAME_COUNT = 108_000;
+const GUARDED_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp"]);
+
+/**
+ * Pure-Node header sniffer for PNG / JPEG / WebP pixel dimensions (zero external deps).
+ * Reads only the leading header bytes so Chrome never allocates a multi-gigabyte bitmap
+ * from a small compressed decompression bomb.
+ *
+ * @param {string} filePath
+ * @returns {{ width: number, height: number, format: string } | null}
+ */
+export function readImageDimensionsSync(filePath) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const head = Buffer.alloc(65_536);
+    const bytesRead = fs.readSync(fd, head, 0, head.length, 0);
+    if (bytesRead < 12) return null;
+
+    // 1. PNG: 8-byte signature + IHDR chunk (width @ 16, height @ 20)
+    if (
+      bytesRead >= 24 &&
+      head[0] === 0x89 &&
+      head[1] === 0x50 &&
+      head[2] === 0x4e &&
+      head[3] === 0x47 &&
+      head[4] === 0x0d &&
+      head[5] === 0x0a &&
+      head[6] === 0x1a &&
+      head[7] === 0x0a &&
+      head.toString("ascii", 12, 16) === "IHDR"
+    ) {
+      return {
+        width: head.readUInt32BE(16),
+        height: head.readUInt32BE(20),
+        format: "png",
+      };
+    }
+
+    // 2. WebP: RIFF....WEBP + VP8 / VP8L / VP8X
+    if (
+      bytesRead >= 30 &&
+      head.toString("ascii", 0, 4) === "RIFF" &&
+      head.toString("ascii", 8, 12) === "WEBP"
+    ) {
+      const chunk = head.toString("ascii", 12, 16);
+      if (chunk === "VP8X") {
+        const w = 1 + (head[24] | (head[25] << 8) | (head[26] << 16));
+        const h = 1 + (head[27] | (head[28] << 8) | (head[29] << 16));
+        return { width: w, height: h, format: "webp" };
+      }
+      if (chunk === "VP8 " && head[23] === 0x9d && head[24] === 0x01 && head[25] === 0x2a) {
+        const w = head.readUInt16LE(26) & 0x3fff;
+        const h = head.readUInt16LE(28) & 0x3fff;
+        return { width: w, height: h, format: "webp" };
+      }
+      if (chunk === "VP8L" && head[20] === 0x2f) {
+        const bits = head.readUInt32LE(21);
+        const w = (bits & 0x3fff) + 1;
+        const h = ((bits >> 14) & 0x3fff) + 1;
+        return { width: w, height: h, format: "webp" };
+      }
+    }
+
+    // 3. JPEG: SOI (0xFFD8) followed by SOF0..SOF15 (excluding DHT=0xC4, JPG=0xC8, DAC=0xCC)
+    if (head[0] === 0xff && head[1] === 0xd8) {
+      let offset = 2;
+      while (offset + 8 < bytesRead) {
+        if (head[offset] !== 0xff) {
+          offset += 1;
+          continue;
+        }
+        while (offset < bytesRead && head[offset] === 0xff) offset += 1;
+        if (offset >= bytesRead) break;
+        const marker = head[offset];
+        offset += 1;
+        if (marker === 0xd9 || marker === 0xda) break; // EOI or SOS
+        if (marker >= 0xd0 && marker <= 0xd7) continue; // RSTn
+        if (offset + 2 > bytesRead) break;
+        const segLen = head.readUInt16BE(offset);
+        if (segLen < 2) break;
+        const isSof =
+          marker >= 0xc0 &&
+          marker <= 0xcf &&
+          marker !== 0xc4 &&
+          marker !== 0xc8 &&
+          marker !== 0xcc;
+        if (isSof && offset + 7 <= bytesRead) {
+          const height = head.readUInt16BE(offset + 3);
+          const width = head.readUInt16BE(offset + 5);
+          return { width, height, format: "jpeg" };
+        }
+        offset += segLen;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error
+      }
+    }
+  }
+}
 
 /**
  * Parse and validate `--preview-frames <ms1,ms2,...>` (1..16 non-negative integers).
@@ -728,7 +840,7 @@ export function validateBundle(rawBundle, { assetsRoot } = {}) {
   if (!Number.isInteger(fps) || fps < 1 || fps > 120) {
     throw new Error(`Invalid fps: ${fps}`);
   }
-  if (!Number.isFinite(totalDurationMs) || totalDurationMs <= 0) {
+  if (!Number.isFinite(totalDurationMs) || totalDurationMs <= 0 || totalDurationMs > MAX_TOTAL_DURATION_MS) {
     throw new Error(`Invalid total_duration_ms: ${totalDurationMs}`);
   }
 
@@ -785,6 +897,9 @@ export function validateBundle(rawBundle, { assetsRoot } = {}) {
   }
 
   const frameCount = Math.max(1, Math.ceil((totalDurationMs / 1000) * fps));
+  if (frameCount > MAX_FRAME_COUNT) {
+    throw new Error(`Bundle frameCount (${frameCount}) exceeds safety cap (${MAX_FRAME_COUNT})`);
+  }
   const normalizedBundle = {
     ...rawBundle,
     composition_graph: graph,
@@ -1092,13 +1207,41 @@ export async function createStageServer(assetAllowlist = new Map(), listenPort =
       }
     }
 
-    if (!filePath || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+    let stat;
+    try {
+      stat = filePath ? fs.statSync(filePath) : null;
+    } catch {
+      stat = null;
+    }
+    if (!filePath || !stat || !stat.isFile()) {
       res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
       res.end("Not Found");
       return;
     }
 
     const ext = path.extname(filePath).toLowerCase();
+    if (pathname.startsWith("/assets/")) {
+      if (stat.size > MAX_ASSET_BYTES) {
+        res.writeHead(413, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("Asset exceeds 25 MiB byte limit");
+        return;
+      }
+      if (GUARDED_IMAGE_EXTS.has(ext)) {
+        const dims = readImageDimensionsSync(filePath);
+        if (
+          dims &&
+          (dims.width > MAX_IMAGE_DIM ||
+            dims.height > MAX_IMAGE_DIM ||
+            dims.width * dims.height > MAX_IMAGE_PIXELS)
+        ) {
+          res.writeHead(413, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end(
+            `Image asset dimensions ${dims.width}x${dims.height} exceed ${MAX_IMAGE_DIM}x${MAX_IMAGE_DIM} safety cap`,
+          );
+          return;
+        }
+      }
+    }
     const contentType = MIME_TYPES[ext] || "application/octet-stream";
     const cacheControl = isImmutableRoute ? "public, max-age=3600, immutable" : "no-store";
     res.writeHead(200, {
@@ -1286,10 +1429,11 @@ class RawCdpClient {
  * @param {string} label
  * @returns {Promise<any>}
  */
-async function runStageExpression(cdp, expression, label) {
+async function runStageExpression(cdp, expression, label, options = {}) {
   const res = await cdp.send("Runtime.evaluate", {
     expression,
     returnByValue: true,
+    awaitPromise: Boolean(options?.awaitPromise),
   });
   if (res?.exceptionDetails) {
     const detail =
@@ -2013,6 +2157,12 @@ export async function runCli(argv = process.argv.slice(2)) {
       cdp,
       `window.__PERSIANCRAFT_LOAD__(JSON.parse(${JSON.stringify(bundleJsonLiteral)}))`,
       "__PERSIANCRAFT_LOAD__",
+    );
+    await runStageExpression(
+      cdp,
+      "window.__PERSIANCRAFT_WAIT_READY__ ? window.__PERSIANCRAFT_WAIT_READY__() : true",
+      "__PERSIANCRAFT_WAIT_READY__",
+      { awaitPromise: true },
     );
     if (cli.transparent) {
       await runStageExpression(

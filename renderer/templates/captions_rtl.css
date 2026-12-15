@@ -1,5 +1,12 @@
 /* PersianCraft Studio Multi-Aspect (9:16, 16:9, 1:1) Persian-First RTL Captions, ThemePackV2 & Scenes */
 
+/* ZWNJ (U+200C) shaping fallback for Lalezar display font so Persian half-spaces never break joins */
+@font-face {
+  font-family: "Lalezar";
+  src: local("Vazirmatn"), local("Vazirmatn Regular"), local("Noto Naskh Arabic");
+  unicode-range: U+200C;
+}
+
 :root {
   --sc-width: 1080px;
   --sc-height: 1920px;

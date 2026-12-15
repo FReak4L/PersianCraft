@@ -62,6 +62,10 @@
       } from "../scenes/registry.mjs";
       import { evaluateStageCamera } from "../engine/stage_camera.mjs";
       import {
+        invalidatePlateImageCache,
+        preloadBundlePlates,
+      } from "../engine/scene_environments.mjs";
+      import {
         invalidateOverlayRenderCache,
         renderCompositionLayers,
       } from "./overlays.js";
@@ -71,6 +75,33 @@
       const RTL_LANG_PREFIXES = new Set(["fa", "ar", "he", "ur", "ps", "ku"]);
       const UNSAFE_CSS_VALUE_RE =
         /[;{}<>\\]|url\s*\(|expression\s*\(|@import|javascript:|\/\*|\*\/|[\r\n\0]/i;
+      const ALLOWED_FONT_FAMILIES = new Set([
+        "vazirmatn",
+        "lalezar",
+        "jetbrains mono",
+        "ibm plex mono",
+        "handjet",
+        "montserrat",
+        "inter",
+        "playfair display",
+        "noto sans arabic",
+        "noto naskh arabic",
+        "shabnam",
+        "sahel",
+        "estedad",
+        "samim",
+        "tahoma",
+        "system-ui",
+        "sans-serif",
+        "serif",
+        "monospace",
+        "ui-monospace",
+      ]);
+      const FONT_CSS_VAR_KEYS = new Set([
+        "--sc-font-headline",
+        "--sc-font-caption",
+        "--sc-font-mono",
+      ]);
 
       const stageEl = document.getElementById("sc-stage");
       const outSlot = document.getElementById("sc-scene-outgoing");
@@ -95,6 +126,7 @@
         locale: { lang: "fa", dir: "rtl" },
         seed: 42,
         appliedCssVarKeys: [],
+        pendingPlatePreload: null,
       };
 
       /**
@@ -115,6 +147,39 @@
       }
 
       /**
+       * Validate a CSS font-family stack against the strict PersianCraft allowlist.
+       * Rejects any arbitrary/unallowlisted font family or CSS injection attempt.
+       * @param {unknown} rawStack
+       * @returns {string | null}
+       */
+      function sanitizeFontFamilyStack(rawStack) {
+        if (typeof rawStack !== "string") {
+          return null;
+        }
+        const trimmed = rawStack.trim();
+        if (!trimmed || trimmed.length > 160 || UNSAFE_CSS_VALUE_RE.test(trimmed)) {
+          return null;
+        }
+        const tokens = trimmed
+          .split(",")
+          .map((part) => part.trim())
+          .filter(Boolean);
+        if (tokens.length === 0 || tokens.length > 8) {
+          return null;
+        }
+        const safeParts = [];
+        for (const token of tokens) {
+          const unquoted = token.replace(/^['"]|['"]$/g, "").trim();
+          const lower = unquoted.toLowerCase();
+          if (!unquoted || !ALLOWED_FONT_FAMILIES.has(lower)) {
+            return null;
+          }
+          safeParts.push(unquoted.includes(" ") ? `"${unquoted}"` : unquoted);
+        }
+        return safeParts.join(", ");
+      }
+
+      /**
        * Validate a `--sc-*` CSS custom property key and value before injecting into `:root`.
        * @param {string} key
        * @param {unknown} value
@@ -130,6 +195,9 @@
         const str = String(value).trim();
         if (!str || str.length > 160 || UNSAFE_CSS_VALUE_RE.test(str)) {
           return null;
+        }
+        if (FONT_CSS_VAR_KEYS.has(key)) {
+          return sanitizeFontFamilyStack(str);
         }
         return str;
       }
@@ -191,11 +259,11 @@
               : "ltr";
         const fontHeadline =
           localeObj && typeof localeObj.font_headline === "string"
-            ? localeObj.font_headline.trim()
+            ? sanitizeFontFamilyStack(localeObj.font_headline)
             : null;
         const fontCaption =
           localeObj && typeof localeObj.font_caption === "string"
-            ? localeObj.font_caption.trim()
+            ? sanitizeFontFamilyStack(localeObj.font_caption)
             : null;
         return { lang, dir, fontHeadline, fontCaption };
       }
@@ -499,6 +567,7 @@
         const safeBundle = bundle && typeof bundle === "object" ? bundle : {};
         stageState.bundle = safeBundle;
         invalidateOverlayRenderCache(overlayRoot);
+        invalidatePlateImageCache();
 
         const rawWidth = Number(
           safeBundle.composition_graph?.width ??
@@ -589,6 +658,12 @@
           document.body.style.background = "transparent";
         }
 
+        const bundleAssets =
+          safeBundle.assets && typeof safeBundle.assets === "object" && !Array.isArray(safeBundle.assets)
+            ? safeBundle.assets
+            : null;
+        stageState.pendingPlatePreload = preloadBundlePlates(safeBundle, bundleAssets);
+
         const initial = window.__PERSIANCRAFT_SEEK__(0);
         return {
           ok: true,
@@ -599,6 +674,38 @@
           beatCount: stageState.beats.length,
           layerCount: Array.isArray(stageState.graph.layers) ? stageState.graph.layers.length : 0,
           initial,
+        };
+      };
+
+      /**
+       * Await deterministic decoding of all allowlisted bundle image plates + `document.fonts.ready`
+       * before frame 0 capture so frame 0 is never blank or missing webfonts.
+       */
+      window.__PERSIANCRAFT_WAIT_READY__ = async function persiancraftWaitReady() {
+        let plateResult = { preloaded: 0, failed: 0, rejectedOversized: 0, urls: [] };
+        if (stageState.pendingPlatePreload) {
+          try {
+            plateResult = await stageState.pendingPlatePreload;
+          } catch {
+            plateResult = { preloaded: 0, failed: 1, rejectedOversized: 0, urls: [] };
+          }
+        }
+        if (document.fonts && document.fonts.ready) {
+          try {
+            await document.fonts.ready;
+          } catch {
+            // Best-effort font readiness wait
+          }
+        }
+        if (plateResult.preloaded > 0) {
+          window.__PERSIANCRAFT_SEEK__(0);
+        }
+        return {
+          ok: true,
+          platesPreloaded: plateResult.preloaded,
+          platesFailed: plateResult.failed,
+          platesRejectedOversized: plateResult.rejectedOversized,
+          fontsReady: true,
         };
       };
 

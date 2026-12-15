@@ -444,6 +444,14 @@ export function evaluateActorKeyframes(actorCfg, timing) {
   );
   let xNorm = Number(transform.x);
   let yNorm = Number(transform.y);
+  const hasExplicitY =
+    (cfg.y !== undefined && cfg.y !== null && Number.isFinite(Number(cfg.y))) ||
+    Boolean(
+      Array.isArray(transformKfSource) &&
+        transformKfSource.some(
+          (kf) => kf && typeof kf === "object" && kf.y !== undefined && kf.y !== null,
+        ),
+    );
   const pathCfg = safePlainObject(cfg.path);
   if (pathCfg.from_x !== undefined && pathCfg.to_x !== undefined) {
     const px0 = finiteClamp(pathCfg.from_x, 0.05, 0.95, defaultX);
@@ -466,6 +474,7 @@ export function evaluateActorKeyframes(actorCfg, timing) {
     propLabel,
     xNorm,
     yNorm,
+    hasExplicitY,
     actorScale: Number(transform.scale),
     facing: safeString(cfg.facing, "front").toLowerCase(),
   };

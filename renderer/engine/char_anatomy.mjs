@@ -852,7 +852,8 @@ function drawStudioFace(ctx, hx, hy, rx, ry, dirSign, isSide, charStyle, emotion
   const my = hy + ry * 0.34;
   const mw = rx * (isSide ? 0.24 : 0.32) * finiteClamp(mouthPose.width ?? 0.65, 0.35, 1.25, 0.65);
   const jawOpen = finiteClamp(mouthPose.jawOpen ?? 0, 0, 1, 0);
-  const roundness = finiteClamp(mouthPose.roundness ?? 0, 0, 1, 0);
+  const roundness = finiteClamp(mouthPose.round ?? mouthPose.roundness ?? 0, 0, 1, 0);
+  const teethAmount = finiteClamp(mouthPose.teeth ?? mouthPose.teethTop ?? 0, 0, 1, 0);
   const smileDir = emo === "sad" || emo === "angry" ? -1 : emo === "happy" || emo === "excited" ? 1 : 0.35;
 
   ctx.strokeStyle = inkColor;
@@ -896,7 +897,7 @@ function drawStudioFace(ctx, hx, hy, rx, ry, dirSign, isSide, charStyle, emotion
     }
     ctx.closePath();
     ctx.fill();
-    if (mouthPose.teethTop > 0.25 && mh > 6) {
+    if (teethAmount > 0.25 && mh > 6) {
       ctx.fillStyle = "#ffffff";
       ctx.fillRect(mx - mw * 0.68, my - mh * 0.12, mw * 1.36, mh * 0.34);
     }
@@ -971,7 +972,9 @@ export function renderStudioActor(ctx, params) {
     thighLen * Math.cos(hipA) + shinLen * Math.cos(hipA - kneeB);
   const maxLegExt = Math.max(legReach(pose.lLeg[0], pose.lLeg[1]), legReach(pose.rLeg[0], pose.rLeg[1]));
   const actorX = params.width * ep.xNorm;
-  const floorY = params.floorY;
+  const floorY = ep.hasExplicitY
+    ? finiteClamp(params.height * ep.yNorm, params.height * 0.25, params.height * 0.96, params.floorY)
+    : params.floorY;
   const pelvis = {
     x: actorX,
     y: floorY - maxLegExt + pose.bob * headR - headR * 0.08,
@@ -1015,11 +1018,11 @@ export function renderStudioActor(ctx, params) {
   // 1. Floor Contact Shadow
   drawFloorShadow(ctx, actorX, floorY, headR, params.isDarkBg);
 
-  // Apply subtle crisp glow for neon kinetic silhouettes on dark stages
+  // Apply subtle crisp glow for neon kinetic silhouettes on dark stages (capped <= 10px for CPU speed)
   ctx.save();
   if (isSilhouette && params.isDarkBg) {
     ctx.shadowColor = inkColor;
-    ctx.shadowBlur = Math.max(4, headR * 0.26);
+    ctx.shadowBlur = Math.min(10, Math.max(4, headR * 0.22));
   }
 
   // 2. Legs & Shoes
@@ -1154,6 +1157,9 @@ export function renderStudioActor(ctx, params) {
   if (!isSilhouette) {
     drawHeadGear(ctx, 0, 0, headRx, headRy, dirSign, cfg, inkColor, strokeW);
   }
+  // Reset shadow state before emotion VFX so silhouette glow never bleeds into sweat/vein/spark glyphs
+  ctx.shadowBlur = 0;
+  ctx.shadowColor = "transparent";
   drawEmotionVfx(ctx, 0, 0, headR, ep.vfx, params.bundleClockMs);
   ctx.restore();
   ctx.restore();
