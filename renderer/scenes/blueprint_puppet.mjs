@@ -6,7 +6,10 @@
 import { evaluateSpringAt, quantizeOnTwos } from "../engine/spring.mjs";
 import { solveTwoBoneIK } from "../engine/ik2bone.mjs";
 import { evaluateEyeState } from "../engine/eye_fsm.mjs";
-import { finiteClamp, safePlainObject, safeString, sanitizeCssColor } from "../engine/safe_props.mjs";
+import { LIMITS, finiteClamp, safePlainObject, safeString, sanitizeCssColor } from "../engine/safe_props.mjs";
+import { evaluateActorKeyframes } from "../engine/char_keyframes.mjs";
+import { renderSpeechBalloonsDom, renderStudioActor } from "../engine/char_anatomy.mjs";
+import { renderEnvironmentBackground, renderEnvironmentForeground } from "../engine/scene_environments.mjs";
 import {
   VALID_VISEMES,
   drawParametricMouth,
@@ -312,9 +315,13 @@ export function renderScene(ctx, sceneHostEl, state) {
   });
   const activeViseme = mouthPose.viseme;
 
+  const rigMode = safeString(beatProps.rig_mode ?? puppetCfg.rig_mode, "legacy").toLowerCase();
+  const durationMs = Math.max(1, finiteClamp(state?.durationMs ?? 3000, 1, 3_600_000, 3000));
+
   if (!ctx) {
     return {
       sceneType: "blueprint_puppet",
+      rigMode,
       puppetEnabled,
       scale,
       viseme: activeViseme,
@@ -337,6 +344,148 @@ export function renderScene(ctx, sceneHostEl, state) {
   const speakerPhrases =
     allPhrases && Object.hasOwn(allPhrases, speakerId) ? allPhrases[speakerId] : null;
   const beatTransitions = resolveNormalizedBeatTransitions(state?.bundle?.beats);
+
+  // Opt-in Studio Keyframed Stickman Multi-Actor Engine (`rig_mode === "stickman"`).
+  // Preserves SCENE_TYPES === 10 and 100% legacy backward compatibility.
+  if (rigMode === "stickman") {
+    const envType = safeString(beatProps.environment ?? puppetCfg.environment, "office_desk").toLowerCase();
+    const envCfg = safePlainObject(beatProps.environment_props ?? beatProps.env_props);
+    const isLandscape = width >= height;
+    const defaultFloorRatio = isLandscape ? 0.84 : 0.67;
+    const floorY = height * finiteClamp(beatProps.floor_y ?? defaultFloorRatio, 0.35, 0.94, defaultFloorRatio);
+    const isDarkBg =
+      envType === "dark_hud_stage" ||
+      envType === "studio_spotlight" ||
+      envType === "blueprint_schematic" ||
+      (envType === "office_desk" && envCfg.time_of_day !== "day");
+
+    const bgPlateInfo = renderEnvironmentBackground(ctx, {
+      envType,
+      envCfg,
+      bundleAssets: state?.bundleAssets ?? state?.bundle?.assets ?? null,
+      width,
+      height,
+      floorY,
+      scale,
+      camera: state?.camera || null,
+      localTimeMs,
+      durationMs,
+      accentColor: palette.accent,
+    });
+
+    const rawActors =
+      Array.isArray(beatProps.actors) && beatProps.actors.length > 0
+        ? beatProps.actors.slice(0, LIMITS.MAX_ACTORS)
+        : [
+            {
+              id: "actor_0",
+              speaker_id: speakerId,
+              x: 0.5,
+              ...puppetCfg,
+            },
+          ];
+
+    const actorAnchors = Object.create(null);
+    const actorReports = [];
+
+    for (let i = 0; i < rawActors.length; i += 1) {
+      const aCfg = safePlainObject(rawActors[i]);
+      const aId = safeString(aCfg.id, `actor_${i}`);
+      const aSpeaker = safeString(aCfg.speaker_id, i === 0 ? speakerId : aId);
+      const aTone = safeString(aCfg.tone_tag, toneTag);
+      const aTrack = resolveVisemeTrackAndClock(state, aSpeaker, beatProps, aCfg, {
+        beatPropPuppet: aCfg,
+        beatPuppetState,
+        beatProps,
+        bundlePuppet,
+      });
+      const aExplicitV = safeString(aCfg.viseme).toUpperCase();
+      const aMouth = evaluateMouthAtTime(aTrack.cues, aTrack.clockMs, {
+        toneTag: aTone,
+        explicitViseme: aExplicitV && VALID_VISEMES.has(aExplicitV) ? aExplicitV : null,
+      });
+      const aPhrases =
+        allPhrases && Object.hasOwn(allPhrases, aSpeaker) ? allPhrases[aSpeaker] : null;
+      const aActing = evaluateFacialActingAtTime({
+        timeMs: aTrack.clockMs,
+        bundleTimeMs: bundleClockMs,
+        cues: aTrack.cues,
+        phrases: aPhrases,
+        allPhrases,
+        speakerId: aSpeaker,
+        toneTag: aTone,
+        gazeTarget: safeString(aCfg.gaze_target) || null,
+        partnerDirX: finiteClamp(aCfg.partner_dir_x, -0.8, 0.8, i % 2 === 0 ? 0.36 : -0.36),
+        beatTransitions,
+        seed: seed + i * 17,
+      });
+
+      const evalPose = evaluateActorKeyframes(aCfg, {
+        localTimeMs,
+        bundleClockMs,
+        durationMs,
+        fps,
+        seed: seed + i * 17,
+      });
+
+      const metrics = renderStudioActor(ctx, {
+        actorCfg: aCfg,
+        evalPose,
+        width,
+        height,
+        floorY,
+        scale,
+        mouthPose: aMouth,
+        acting: aActing,
+        bundleClockMs,
+        seed: seed + i * 17,
+        isDarkBg,
+      });
+      actorAnchors[aId] = metrics;
+      if (i === 0) {
+        actorAnchors.__default = metrics;
+      }
+      actorReports.push({
+        id: aId,
+        speakerId: aSpeaker,
+        pose: evalPose.poseName,
+        emotion: evalPose.emotion,
+        viseme: aMouth.viseme,
+        footY: Number(metrics.footY.toFixed(2)),
+        headRadius: Number(metrics.headRadius.toFixed(2)),
+      });
+    }
+
+    const fgPlateInfo = renderEnvironmentForeground(ctx, {
+      envType,
+      envCfg,
+      bundleAssets: state?.bundleAssets ?? state?.bundle?.assets ?? null,
+      camera: state?.camera || null,
+      width,
+      height,
+      floorY,
+      scale,
+      localTimeMs,
+      durationMs,
+    });
+
+    renderSpeechBalloonsDom(sceneHostEl, beatProps.speech_balloons, actorAnchors, width, height);
+
+    return {
+      sceneType: "blueprint_puppet",
+      rigMode: "stickman",
+      environment: envType,
+      bgPlateUrl: bgPlateInfo.bgPlateUrl,
+      fgPlateUrl: fgPlateInfo.fgPlateUrl,
+      puppetEnabled: true,
+      actorCount: actorReports.length,
+      actors: actorReports,
+      floorY: Number(floorY.toFixed(2)),
+      scale,
+      viseme: actorReports[0]?.viseme || activeViseme,
+    };
+  }
+
   const acting = evaluateFacialActingAtTime({
     timeMs: resolvedTrack.clockMs,
     bundleTimeMs: bundleClockMs,
