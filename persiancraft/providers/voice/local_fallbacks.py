@@ -2309,22 +2309,27 @@ def _phonemize_espeak_ipa(text: str, *, voice: str = "fa") -> str:
     return " ".join(proc.stdout.split())
 
 
-def _text_to_piper_phoneme_ids(
+def _text_to_piper_phoneme_ids_with_spans(
     text: str,
     phoneme_id_map: dict[str, list[int]] | None,
     *,
     phoneme_type: str = "espeak",
     espeak_voice: str = "fa",
     phonemizer: Callable[[str, str], str] | None = None,
-) -> tuple[list[str], list[int]]:
-    """Map normalized Persian text into Piper VITS phoneme IDs using the configured frontend."""
+) -> tuple[list[str], list[int], list[tuple[int, int]] | None]:
+    """Map normalized Persian text into Piper VITS phoneme IDs plus exact per-word ID spans.
+
+    Preserves the exact character-by-character ID stream (including repeated spaces/newlines)
+    and returns ``word_spans = None`` whenever the frontend splits/merges words so Ceil
+    alignment is never mislabeled over proportional splits.
+    """
     cleaned = _TINY_AVA_INLINE_TAG_RE.sub(" ", text or "")
     normalized = normalize_persian(cleaned)
     words = [tok for tok in normalized.split() if tok]
     if not words:
-        return [], []
+        return [], [], None
     if not phoneme_id_map:
-        return words, []
+        return words, [], None
 
     bos_ids = phoneme_id_map.get("^", [1])
     eos_ids = phoneme_id_map.get("$", [2])
@@ -2342,14 +2347,143 @@ def _text_to_piper_phoneme_ids(
 
     ids: list[int] = list(bos_ids)
     matched_any = False
+    group_spans: list[tuple[int, int]] = []
+    in_group = False
+    group_start = len(ids)
     for ch in phoneme_str:
-        mapped = phoneme_id_map.get(ch)
-        if mapped:
-            ids.extend(int(x) for x in mapped)
-            ids.extend(pad_ids)
-            matched_any = True
+        if ch.isspace():
+            if in_group:
+                group_spans.append((group_start, len(ids)))
+                in_group = False
+            mapped = phoneme_id_map.get(ch)
+            if mapped:
+                ids.extend(int(x) for x in mapped)
+                ids.extend(pad_ids)
+                matched_any = True
+        else:
+            if not in_group:
+                group_start = len(ids)
+                in_group = True
+            mapped = phoneme_id_map.get(ch)
+            if mapped:
+                ids.extend(int(x) for x in mapped)
+                ids.extend(pad_ids)
+                matched_any = True
+    if in_group:
+        group_spans.append((group_start, len(ids)))
     ids.extend(eos_ids)
-    return words, (ids if matched_any else [])
+    if not matched_any:
+        return words, [], None
+
+    if len(group_spans) == len(words) and all(e > s for s, e in group_spans):
+        word_spans: list[tuple[int, int]] | None = group_spans
+    else:
+        word_spans = None
+    return words, ids, word_spans
+
+
+def _text_to_piper_phoneme_ids(
+    text: str,
+    phoneme_id_map: dict[str, list[int]] | None,
+    *,
+    phoneme_type: str = "espeak",
+    espeak_voice: str = "fa",
+    phonemizer: Callable[[str, str], str] | None = None,
+) -> tuple[list[str], list[int]]:
+    """Map normalized Persian text into Piper VITS phoneme IDs using the configured frontend."""
+    words, ids, _ = _text_to_piper_phoneme_ids_with_spans(
+        text,
+        phoneme_id_map,
+        phoneme_type=phoneme_type,
+        espeak_voice=espeak_voice,
+        phonemizer=phonemizer,
+    )
+    return words, ids
+
+
+def plan_piper_alignment_graph_patch(
+    graph_nodes: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Locate the single VITS ``Ceil`` duration op to expose as a 2nd ONNX output (Piper-LCA)."""
+    ceil_nodes = [
+        node
+        for node in graph_nodes
+        if str(node.get("op_type") or "").strip() == "Ceil"
+    ]
+    if len(ceil_nodes) != 1:
+        return {
+            "patchable": False,
+            "ceil_node_count": len(ceil_nodes),
+            "alignment_output_name": None,
+        }
+    outputs = ceil_nodes[0].get("outputs")
+    if (
+        not isinstance(outputs, (list, tuple))
+        or len(outputs) == 0
+        or not isinstance(outputs[0], str)
+        or not outputs[0].strip()
+    ):
+        return {
+            "patchable": False,
+            "ceil_node_count": 1,
+            "alignment_output_name": None,
+        }
+    out_name = outputs[0]
+    return {
+        "patchable": True,
+        "ceil_node_count": 1,
+        "alignment_output_name": out_name,
+        "output_dtype": "float32",
+    }
+
+
+def extract_piper_word_timings_from_ceil_durations(
+    words: Sequence[str],
+    word_phoneme_spans: Sequence[tuple[int, int]],
+    ceil_durations: Sequence[float],
+    *,
+    sample_rate_hz: int = _PIPER_DEFAULT_SAMPLE_RATE_HZ,
+    hop_length: int = 256,
+    total_duration_ms: int | None = None,
+) -> list[WordTiming]:
+    """Convert patched Piper VITS ``Ceil`` phoneme frame counts into exact ``WordTiming`` spans."""
+    if isinstance(sample_rate_hz, bool) or sample_rate_hz <= 0:
+        raise ValueError("sample_rate_hz must be a positive integer")
+    if isinstance(hop_length, bool) or hop_length <= 0:
+        raise ValueError("hop_length must be a positive integer")
+    if len(words) != len(word_phoneme_spans):
+        raise ValueError("words and word_phoneme_spans must have identical length")
+    if not words:
+        return []
+
+    clean_durs = [
+        float(d) if (math.isfinite(float(d)) and float(d) > 0.0) else 0.0
+        for d in ceil_durations
+    ]
+    frame_ms = (float(hop_length) * 1000.0) / float(sample_rate_hz)
+    raw_total_ms = sum(clean_durs) * frame_ms
+    scale = (
+        (float(total_duration_ms) / raw_total_ms)
+        if (total_duration_ms is not None and total_duration_ms > 0 and raw_total_ms > 0.0)
+        else 1.0
+    )
+
+    timings: list[WordTiming] = []
+    prev_end = 0
+    n_durs = len(clean_durs)
+    for word, (pid_s, pid_e) in zip(words, word_phoneme_spans, strict=True):
+        s_idx = max(0, min(n_durs, int(pid_s)))
+        e_idx = max(s_idx, min(n_durs, int(pid_e)))
+        start_ms = max(prev_end, round(sum(clean_durs[:s_idx]) * frame_ms * scale))
+        end_ms = max(start_ms, round(sum(clean_durs[:e_idx]) * frame_ms * scale))
+        if total_duration_ms is not None and total_duration_ms >= 0:
+            start_ms = min(total_duration_ms, start_ms)
+            end_ms = min(total_duration_ms, max(start_ms, end_ms))
+        prev_end = end_ms
+        timings.append(
+            WordTiming(word=str(word), display_word=str(word), start_ms=start_ms, end_ms=end_ms)
+        )
+    return timings
 
 
 class PiperFarsiProvider:
@@ -2580,9 +2714,10 @@ class PiperFarsiProvider:
         audio_bytes: bytes | None = None
         rtf = 0.0
         mode = "offline_fallback"
+        ceil_word_timings: list[WordTiming] | None = None
 
         if session is not None and callable(getattr(session, "run", None)):
-            words, phoneme_ids = _text_to_piper_phoneme_ids(
+            words, phoneme_ids, word_phoneme_spans = _text_to_piper_phoneme_ids_with_spans(
                 block.combined_tts_text,
                 phoneme_id_map,
                 phoneme_type=phoneme_type,
@@ -2636,6 +2771,20 @@ class PiperFarsiProvider:
             audio_dur_s = audio_len / float(sample_rate_hz) if audio_len > 0 else 0.0
             rtf = round(elapsed_s / audio_dur_s, 4) if audio_dur_s > 0.0 else 0.0
             total_ms = max(0, round(audio_dur_s * 1000.0))
+            if len(outputs) >= 2 and outputs[1] is not None and word_phoneme_spans is not None:
+                raw_ceil = _flatten_floats(outputs[1])
+                if (
+                    len(raw_ceil) == len(phoneme_ids)
+                    and all(math.isfinite(d) and d >= 0.0 for d in raw_ceil)
+                    and sum(sum(raw_ceil[s:e]) for s, e in word_phoneme_spans) > 0.0
+                ):
+                    ceil_word_timings = extract_piper_word_timings_from_ceil_durations(
+                        words,
+                        word_phoneme_spans,
+                        raw_ceil,
+                        sample_rate_hz=sample_rate_hz,
+                        total_duration_ms=total_ms,
+                    )
             mode = "onnx"
         elif dry_run:
             cleaned = _TINY_AVA_INLINE_TAG_RE.sub(" ", block.combined_tts_text or "")
@@ -2647,19 +2796,28 @@ class PiperFarsiProvider:
                 "load a valid model_path or pass dry_run=True for timing-only preview"
             )
 
-        timings: list[WordTiming] = []
-        total_chars = max(1, sum(len(w) for w in words))
-        cursor_ms = 0.0
-        prev_end = 0
-        for w in words:
-            start_ms = max(prev_end, round(cursor_ms))
-            cursor_ms += total_ms * (len(w) / float(total_chars))
-            end_ms = max(start_ms, round(cursor_ms))
-            prev_end = end_ms
-            timings.append(WordTiming(word=w, display_word=w, start_ms=start_ms, end_ms=end_ms))
+        if ceil_word_timings is not None:
+            timings = ceil_word_timings
+            source_aligner = "piper_farsi_ceil_onnx"
+            timeline_total_ms = max(total_ms, timings[-1].end_ms if timings else 0)
+        else:
+            timings = []
+            total_chars = max(1, sum(len(w) for w in words))
+            cursor_ms = 0.0
+            prev_end = 0
+            for w in words:
+                start_ms = max(prev_end, round(cursor_ms))
+                cursor_ms += total_ms * (len(w) / float(total_chars))
+                end_ms = max(start_ms, round(cursor_ms))
+                prev_end = end_ms
+                timings.append(
+                    WordTiming(word=w, display_word=w, start_ms=start_ms, end_ms=end_ms)
+                )
+            source_aligner = "piper_farsi_onnx" if mode == "onnx" else "piper_farsi_dry_run"
+            timeline_total_ms = timings[-1].end_ms if timings else 0
         timeline = WordTimelineV1(
-            source_aligner="piper_farsi_onnx" if mode == "onnx" else "piper_farsi_dry_run",
-            total_duration_ms=timings[-1].end_ms if timings else 0,
+            source_aligner=source_aligner,
+            total_duration_ms=timeline_total_ms,
             words=timings,
             token_crosswalk=[
                 {"tts_index": i, "tts_word": item.word, "display_word": item.display_word}
@@ -2681,3 +2839,530 @@ class PiperFarsiProvider:
             "rtf": rtf,
             "rtf_within_budget": rtf <= max_rtf,
         }
+
+
+def split_speech_min_prob_cuts(
+    frame_probs: Sequence[float],
+    *,
+    frame_ms: int = 20,
+    limit_s: float = 20.0,
+    edge_margin_ratio: float = 0.1,
+) -> list[tuple[int, int]]:
+    """Iterative minimum-probability splitter for long speech (salute-developers/GigaAM).
+
+    Splits a contiguous speech probability timeline exceeding ``limit_s`` at the lowest-prob
+    interior frame preserving minimum partition count and edge margin ``edge_margin_ratio``.
+    """
+    if isinstance(frame_ms, bool) or frame_ms <= 0:
+        raise ValueError("frame_ms must be a positive integer")
+    if not math.isfinite(limit_s) or limit_s <= 0.0:
+        raise ValueError("limit_s must be a positive finite float")
+    if not math.isfinite(edge_margin_ratio) or not (0.0 <= edge_margin_ratio < 0.45):
+        raise ValueError("edge_margin_ratio must be in [0.0, 0.45)")
+
+    probs = [float(p) for p in frame_probs]
+    n = len(probs)
+    if n == 0:
+        return []
+    limit_frames = math.floor(limit_s * 1000.0 / float(frame_ms))
+    if limit_frames < 1:
+        raise ValueError(
+            f"limit_s={limit_s} is shorter than a single frame ({frame_ms} ms)"
+        )
+    if n <= limit_frames:
+        return [(0, n * frame_ms)]
+
+    # Iterative stack-based partition producing left-to-right (start_ms, end_ms) spans.
+    result: list[tuple[int, int]] = []
+    stack: list[tuple[int, int]] = [(0, n)]
+    while stack:
+        lo, hi = stack.pop()
+        length = hi - lo
+        if length <= limit_frames:
+            result.append((lo * frame_ms, hi * frame_ms))
+            continue
+        parts = math.ceil(length / float(limit_frames))
+        margin = min(max(1, round(limit_frames * edge_margin_ratio)), max(1, (length - 1) // 2))
+        candidates: list[int] = []
+        for k in range(lo + margin, hi - margin + 1):
+            left_parts = math.ceil((k - lo) / float(limit_frames))
+            right_parts = math.ceil((hi - k) / float(limit_frames))
+            if left_parts + right_parts == parts:
+                candidates.append(k)
+        cut = lo + (length // 2) if not candidates else min(candidates, key=lambda idx: probs[idx])
+        stack.append((cut, hi))
+        stack.append((lo, cut))
+    return result
+
+
+def _sigmoid_clamped(val: float) -> float:
+    return 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, val))))
+
+
+def _compute_log_mel_features(
+    floats: Sequence[float],
+    *,
+    sample_rate: int,
+    n_mels: int = 64,
+    win_length: int = 400,
+    hop_length: int = 160,
+    np_mod: Any = None,
+) -> tuple[Any, int]:
+    """Compute log-mel spectrogram ``[1, n_mels, n_frames]`` for upstream GigaAMVAD ONNX."""
+    n_fft = 1
+    while n_fft < win_length:
+        n_fft <<= 1
+    n_bins = n_fft // 2 + 1
+    pad = win_length // 2
+    padded = ([0.0] * pad) + [float(x) for x in floats] + ([0.0] * pad)
+    n_frames = max(1, 1 + max(0, len(padded) - win_length) // hop_length)
+
+    def _hz_to_mel(hz: float) -> float:
+        return 2595.0 * math.log10(1.0 + hz / 700.0)
+
+    def _mel_to_hz(mel: float) -> float:
+        return 700.0 * (10.0 ** (mel / 2595.0) - 1.0)
+
+    lo_mel = _hz_to_mel(0.0)
+    hi_mel = _hz_to_mel(float(sample_rate) * 0.5)
+    mel_pts = [lo_mel + (hi_mel - lo_mel) * i / float(n_mels + 1) for i in range(n_mels + 2)]
+    hz_pts = [_mel_to_hz(m) for m in mel_pts]
+    bin_pts = [int(math.floor((n_fft + 1) * hz / float(sample_rate))) for hz in hz_pts]
+
+    if np_mod is not None:
+        win = np_mod.hanning(win_length).astype(np_mod.float32)
+        sig = np_mod.asarray(padded, dtype=np_mod.float32)
+        frames = np_mod.zeros((n_frames, n_fft), dtype=np_mod.float32)
+        for idx in range(n_frames):
+            start = idx * hop_length
+            seg = sig[start : start + win_length]
+            seg_len = int(seg.shape[0])
+            if seg_len > 0:
+                frames[idx, :seg_len] = seg * win[:seg_len]
+        spec = np_mod.fft.rfft(frames, n=n_fft, axis=1)
+        power = (spec.real * spec.real + spec.imag * spec.imag).astype(np_mod.float32)
+        fb = np_mod.zeros((n_mels, n_bins), dtype=np_mod.float32)
+        for m in range(n_mels):
+            left, center, right = bin_pts[m], bin_pts[m + 1], bin_pts[m + 2]
+            if center > left:
+                for b in range(max(0, left), min(n_bins, center)):
+                    fb[m, b] = (b - left) / float(center - left)
+            if right > center:
+                for b in range(max(0, center), min(n_bins, right)):
+                    fb[m, b] = (right - b) / float(right - center)
+            if left == center == right and 0 <= center < n_bins:
+                fb[m, center] = 1.0
+        mel_e = fb @ power.T  # [n_mels, n_frames]
+        log_mel = np_mod.log(np_mod.maximum(mel_e, 1e-6)).astype(np_mod.float32)
+        return log_mel[np_mod.newaxis, :, :], n_frames
+
+    # Pure-Python fallback when numpy is unavailable.
+    win_py = [
+        0.5 - 0.5 * math.cos(2.0 * math.pi * k / float(max(1, win_length - 1)))
+        for k in range(win_length)
+    ]
+    mel_rows: list[list[float]] = [[0.0] * n_frames for _ in range(n_mels)]
+    for t_idx in range(n_frames):
+        start = t_idx * hop_length
+        seg = padded[start : start + win_length]
+        energy = sum((seg[i] * win_py[i]) ** 2 for i in range(len(seg))) / float(max(1, win_length))
+        val = math.log(max(energy, 1e-6))
+        for m in range(n_mels):
+            mel_rows[m][t_idx] = val
+    return [mel_rows], n_frames
+
+
+def _classify_gigaam_session_interface(session: Any) -> tuple[str, dict[str, Any]]:
+    """Inspect GigaAMVAD ONNX inputs: ``features_lengths``, ``waveform``, or ``unsupported``."""
+    get_inputs = getattr(session, "get_inputs", None)
+    if not callable(get_inputs):
+        return "waveform", {"audio": "input"}
+    try:
+        metas = list(get_inputs())
+    except Exception:
+        return "waveform", {"audio": "input"}
+    if not metas:
+        return "waveform", {"audio": "input"}
+
+    if len(metas) == 1:
+        shape = getattr(metas[0], "shape", None)
+        if isinstance(shape, (list, tuple)) and len(shape) >= 3:
+            return "unsupported", {}
+        name = str(getattr(metas[0], "name", "input") or "input")
+        return "waveform", {"audio": name}
+
+    if len(metas) == 2:
+        feat_meta: Any = None
+        len_meta: Any = None
+        for m in metas:
+            name = str(getattr(m, "name", "") or "").lower()
+            shape = getattr(m, "shape", None)
+            if "len" in name:
+                len_meta = m
+            elif (
+                "feat" in name
+                or "mel" in name
+                or "input" in name
+                or (isinstance(shape, (list, tuple)) and len(shape) == 3 and feat_meta is None)
+            ):
+                feat_meta = m
+            elif isinstance(shape, (list, tuple)) and len(shape) == 1 and len_meta is None:
+                len_meta = m
+        if feat_meta is not None and len_meta is not None and feat_meta is not len_meta:
+            feat_shape = getattr(feat_meta, "shape", None)
+            model_n_mels: int | None = None
+            if (
+                isinstance(feat_shape, (list, tuple))
+                and len(feat_shape) >= 2
+                and isinstance(feat_shape[1], int)
+                and feat_shape[1] > 0
+            ):
+                model_n_mels = int(feat_shape[1])
+            return "features_lengths", {
+                "features": str(getattr(feat_meta, "name", "features")),
+                "lengths": str(getattr(len_meta, "name", "lengths")),
+                "n_mels": model_n_mels,
+            }
+        return "unsupported", {}
+
+    return "unsupported", {}
+
+
+class GigaAmVadSegmenter:
+    """Opt-in 1.33M MIT GigaAMVAD ONNX wrapper (84.9% ESC-50 noise rejection, 0 MiB when off).
+
+    Supports both the upstream ``salute-developers/GigaAM`` ``to_onnx()`` 2-input export
+    (``features [1, n_mels, T]`` + ``lengths [1]`` -> ``logits`` + ``sigmoid``) and
+    single-input waveform ONNX exports, with exact sample-hop RMS fallback when no model is loaded.
+    """
+
+    def __init__(
+        self,
+        model_path: Path | None = None,
+        *,
+        ort_module: Any = None,
+        n_mels: int = 64,
+        win_length: int = 400,
+        hop_length: int = 160,
+        subsampling_factor: int | None = None,
+        step_ms: float | None = None,
+    ) -> None:
+        if isinstance(n_mels, bool) or int(n_mels) <= 0:
+            raise ValueError("n_mels must be a positive integer")
+        if isinstance(win_length, bool) or int(win_length) <= 0:
+            raise ValueError("win_length must be a positive integer")
+        if isinstance(hop_length, bool) or int(hop_length) <= 0:
+            raise ValueError("hop_length must be a positive integer")
+        if subsampling_factor is not None and (
+            isinstance(subsampling_factor, bool) or int(subsampling_factor) <= 0
+        ):
+            raise ValueError("subsampling_factor must be a positive integer")
+        if step_ms is not None and (
+            isinstance(step_ms, bool)
+            or not math.isfinite(float(step_ms))
+            or float(step_ms) <= 0.0
+        ):
+            raise ValueError("step_ms must be a positive finite float")
+
+        self.license: str = "MIT"
+        self.commercial_safe: bool = True
+        self.model_params_m: float = 1.33
+        self.esc50_rejection_pct: float = 84.9
+        self.model_path: Path | None = Path(model_path) if model_path is not None else None
+        self._n_mels: int = int(n_mels)
+        self._win_length: int = int(win_length)
+        self._hop_length: int = int(hop_length)
+        self._subsampling_factor: int | None = (
+            int(subsampling_factor) if subsampling_factor is not None else None
+        )
+        self._step_ms: float | None = float(step_ms) if step_ms is not None else None
+        self._session_options: Any = create_onnx_session_options(ort_module=ort_module)
+        self._session: Any = None
+        self._session_interface: str = "none"
+        self._session_binding: dict[str, Any] = {}
+        if self.model_path is not None:
+            sess = _create_onnx_inference_session(
+                self.model_path,
+                self._session_options,
+                ort_module=ort_module,
+            )
+            if sess is not None:
+                iface, binding = _classify_gigaam_session_interface(sess)
+                if iface == "unsupported":
+                    raise ValueError(
+                        "Unsupported GigaAMVAD ONNX model input signature; expected upstream "
+                        "(features, lengths) or a single waveform input"
+                    )
+                self._session = sess
+                self._session_interface = iface
+                self._session_binding = binding
+
+    @property
+    def session_options(self) -> Any:
+        return self._session_options
+
+    @property
+    def session(self) -> Any:
+        return self._session
+
+    def close(self) -> None:
+        self._session = None
+        self._session_interface = "none"
+        self._session_binding = {}
+        gc.collect()
+        _trim_process_memory()
+
+    def _predict_frame_probs_onnx(
+        self,
+        floats: list[float],
+        *,
+        sample_rate: int,
+        frame_ms: int,
+    ) -> tuple[list[float], float] | None:
+        if self._session is None or not callable(getattr(self._session, "run", None)):
+            return None
+        try:
+            np_mod: Any = importlib.import_module("numpy")
+        except ImportError:
+            np_mod = None
+
+        iface = self._session_interface
+        binding = self._session_binding
+        if iface == "none":
+            iface, binding = _classify_gigaam_session_interface(self._session)
+            if iface == "unsupported":
+                raise ValueError(
+                    "Unsupported GigaAMVAD ONNX model input signature; expected upstream "
+                    "(features, lengths) or a single waveform input"
+                )
+
+        out_name = ""
+        get_outputs = getattr(self._session, "get_outputs", None)
+        if callable(get_outputs):
+            with contextlib.suppress(Exception):
+                out_metas = list(get_outputs())
+                if out_metas and getattr(out_metas[0], "name", None):
+                    out_name = str(out_metas[0].name).lower()
+
+        if iface == "features_lengths":
+            eff_n_mels = int(binding.get("n_mels") or self._n_mels)
+            feat_tensor, n_mel_frames = _compute_log_mel_features(
+                floats,
+                sample_rate=sample_rate,
+                n_mels=eff_n_mels,
+                win_length=self._win_length,
+                hop_length=self._hop_length,
+                np_mod=np_mod,
+            )
+            len_tensor: Any = (
+                np_mod.asarray([n_mel_frames], dtype=np_mod.int64)
+                if np_mod is not None
+                else [n_mel_frames]
+            )
+            outputs = self._session.run(
+                None,
+                {binding["features"]: feat_tensor, binding["lengths"]: len_tensor},
+            )
+            if not outputs:
+                return None
+            raw = _flatten_floats(outputs[0])
+            if not raw:
+                return None
+            is_explicit_probs = "prob" in out_name and all(
+                math.isfinite(v) and 0.0 <= v <= 1.0 for v in raw
+            )
+            probs = [
+                (
+                    max(0.0, min(1.0, v))
+                    if is_explicit_probs
+                    else _sigmoid_clamped(v)
+                )
+                if math.isfinite(v)
+                else 0.0
+                for v in raw
+            ]
+            if self._step_ms is not None:
+                step_ms = self._step_ms
+            elif self._subsampling_factor is not None:
+                step_ms = (self._subsampling_factor * self._hop_length * 1000.0) / float(
+                    sample_rate
+                )
+            else:
+                inferred_sub = max(1, round(n_mel_frames / float(max(1, len(probs)))))
+                step_ms = (inferred_sub * self._hop_length * 1000.0) / float(sample_rate)
+            return probs, step_ms
+
+        # Single-input waveform ONNX export path
+        in_name = str(binding.get("audio") or "input")
+        wav_tensor: Any = (
+            np_mod.asarray([floats], dtype=np_mod.float32) if np_mod is not None else [floats]
+        )
+        outputs = self._session.run(None, {in_name: wav_tensor})
+        if not outputs:
+            return None
+        raw = _flatten_floats(outputs[0])
+        if not raw:
+            return None
+        looks_like_logits = "logit" in out_name or any(
+            math.isfinite(v) and (v < 0.0 or v > 1.0) for v in raw
+        )
+        probs = [
+            (_sigmoid_clamped(v) if looks_like_logits else max(0.0, min(1.0, v)))
+            if math.isfinite(v)
+            else 0.0
+            for v in raw
+        ]
+        total_ms = (len(floats) * 1000.0) / float(sample_rate)
+        step_ms = (
+            self._step_ms
+            if self._step_ms is not None
+            else (total_ms / float(max(1, len(probs))))
+        )
+        return probs, step_ms
+
+    def detect_speech_segments(
+        self,
+        pcm16_bytes: bytes | Sequence[float],
+        *,
+        sample_rate: int = 16000,
+        frame_ms: int = 20,
+        speech_threshold: float = 0.5,
+        neg_threshold: float = 0.35,
+        speech_pad_ms: int = 30,
+        min_speech_ms: int = 90,
+        min_silence_ms: int = 200,
+        max_speech_duration_s: float | None = 20.0,
+    ) -> list[dict[str, int]]:
+        """Detect speech spans using GigaAMVAD ONNX (or RMS fallback) + min-prob long splitting."""
+        if isinstance(sample_rate, bool) or sample_rate <= 0:
+            raise ValueError("sample_rate must be a positive integer")
+        if isinstance(frame_ms, bool) or frame_ms <= 0:
+            raise ValueError("frame_ms must be a positive integer")
+        if (
+            isinstance(speech_threshold, bool)
+            or isinstance(neg_threshold, bool)
+            or not math.isfinite(float(speech_threshold))
+            or not math.isfinite(float(neg_threshold))
+            or not (0.0 <= float(neg_threshold) <= float(speech_threshold) <= 1.0)
+        ):
+            raise ValueError("Require finite 0.0 <= neg_threshold <= speech_threshold <= 1.0")
+        if isinstance(speech_pad_ms, bool) or speech_pad_ms < 0:
+            raise ValueError("speech_pad_ms must be non-negative")
+        if isinstance(min_speech_ms, bool) or min_speech_ms < 0:
+            raise ValueError("min_speech_ms must be non-negative")
+        if isinstance(min_silence_ms, bool) or min_silence_ms < 0:
+            raise ValueError("min_silence_ms must be non-negative")
+        if max_speech_duration_s is not None and (
+            isinstance(max_speech_duration_s, bool)
+            or not math.isfinite(float(max_speech_duration_s))
+            or float(max_speech_duration_s) <= 0.0
+        ):
+            raise ValueError("max_speech_duration_s must be a positive finite float")
+
+        floats = (
+            _decode_pcm16_or_floats(bytes(pcm16_bytes))
+            if isinstance(pcm16_bytes, (bytes, bytearray, memoryview))
+            else [float(x) for x in pcm16_bytes]
+        )
+        total_samples = len(floats)
+        if total_samples == 0:
+            return []
+        total_ms = round(total_samples * 1000.0 / float(sample_rate))
+
+        onnx_pred = self._predict_frame_probs_onnx(
+            floats, sample_rate=sample_rate, frame_ms=frame_ms
+        )
+        if onnx_pred is not None:
+            probs, eff_frame_ms = onnx_pred
+            rms_hop: int | None = None
+        else:
+            rms_hop = max(1, round(sample_rate * frame_ms / 1000.0))
+            n_frames = (total_samples + rms_hop - 1) // rms_hop
+            probs = [
+                min(
+                    1.0,
+                    _frame_rms(floats[i * rms_hop : min(total_samples, (i + 1) * rms_hop)]) / 0.04,
+                )
+                for i in range(n_frames)
+            ]
+            eff_frame_ms = (rms_hop * 1000.0) / float(sample_rate)
+
+        def _idx_to_ms(idx: int) -> int:
+            if rms_hop is not None:
+                samp = min(total_samples, idx * rms_hop)
+                return min(total_ms, round(samp * 1000.0 / float(sample_rate)))
+            return min(total_ms, round(idx * eff_frame_ms))
+
+        n_probs = len(probs)
+        raw_spans: list[tuple[int, int]] = []
+        in_speech = False
+        start_idx = 0
+        for idx, p in enumerate(probs):
+            if not in_speech and p >= speech_threshold:
+                in_speech = True
+                start_idx = idx
+            elif in_speech and p < neg_threshold:
+                in_speech = False
+                s_ms = _idx_to_ms(start_idx)
+                e_ms = _idx_to_ms(idx)
+                if e_ms > s_ms:
+                    raw_spans.append((s_ms, e_ms))
+        if in_speech:
+            s_ms = _idx_to_ms(start_idx)
+            if total_ms > s_ms:
+                raw_spans.append((s_ms, total_ms))
+        if not raw_spans:
+            return []
+
+        merged: list[list[int]] = [[raw_spans[0][0], raw_spans[0][1]]]
+        for seg_s, seg_e in raw_spans[1:]:
+            if seg_s - merged[-1][1] < min_silence_ms:
+                merged[-1][1] = max(merged[-1][1], seg_e)
+            else:
+                merged.append([seg_s, seg_e])
+
+        limit_ms_cap: int | None = None
+        if max_speech_duration_s is not None and max_speech_duration_s > 0.0:
+            limit_ms_cap = round(max_speech_duration_s * 1000.0)
+            split_out: list[list[int]] = []
+            for seg_s, seg_e in merged:
+                if seg_e - seg_s <= limit_ms_cap:
+                    split_out.append([seg_s, seg_e])
+                    continue
+                i_lo = max(0, min(n_probs - 1, int(seg_s / max(1e-6, eff_frame_ms))))
+                i_hi = max(i_lo + 1, min(n_probs, math.ceil(seg_e / max(1e-6, eff_frame_ms))))
+                sub_cuts = split_speech_min_prob_cuts(
+                    probs[i_lo:i_hi],
+                    frame_ms=max(1, round(eff_frame_ms)),
+                    limit_s=max_speech_duration_s,
+                )
+                for cut_idx, (sub_s, sub_e) in enumerate(sub_cuts):
+                    cs = min(seg_e, seg_s + sub_s)
+                    ce = seg_e if cut_idx == len(sub_cuts) - 1 else min(seg_e, seg_s + sub_e)
+                    if ce > cs:
+                        split_out.append([cs, ce])
+            merged = split_out
+
+        if speech_pad_ms > 0:
+            padded: list[list[int]] = []
+            for s, e in merged:
+                if limit_ms_cap is not None:
+                    remaining = max(0, limit_ms_cap - (e - s))
+                    left_pad = min(speech_pad_ms, remaining // 2)
+                    right_pad = min(speech_pad_ms, remaining - left_pad)
+                else:
+                    left_pad = speech_pad_ms
+                    right_pad = speech_pad_ms
+                padded.append([max(0, s - left_pad), min(total_ms, e + right_pad)])
+            for i in range(1, len(padded)):
+                if padded[i - 1][1] > padded[i][0]:
+                    mid = (padded[i - 1][1] + padded[i][0]) // 2
+                    padded[i - 1][1] = mid
+                    padded[i][0] = mid
+            merged = padded
+
+        return [
+            {"start_ms": s, "end_ms": e}
+            for s, e in merged
+            if (e - s) >= min_speech_ms
+        ]

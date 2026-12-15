@@ -1081,6 +1081,8 @@ class PersianG2pTinyAdapter:
         encoder_path: Path | str | None = None,
         decoder_path: Path | str | None = None,
         ezafe_onnx_path: Path | str | None = None,
+        ezafe_tokenizer_path: Path | str | None = None,
+        ezafe_tokenizer: Any = None,
         use_onnx: bool = True,
         ort_module: Any = None,
     ) -> None:
@@ -1088,6 +1090,11 @@ class PersianG2pTinyAdapter:
         self.encoder_path = Path(encoder_path) if encoder_path is not None else None
         self.decoder_path = Path(decoder_path) if decoder_path is not None else None
         self.ezafe_onnx_path = Path(ezafe_onnx_path) if ezafe_onnx_path is not None else None
+        self.ezafe_tokenizer_path = (
+            Path(ezafe_tokenizer_path) if ezafe_tokenizer_path is not None else None
+        )
+        self._ezafe_tokenizer: Any = ezafe_tokenizer
+        self._ezafe_tokenizer_attempted: bool = ezafe_tokenizer is not None
         self._ezafe_use_onnx = bool(use_onnx)
         self._ezafe_session: Any = None
         self._ezafe_session_attempted: bool = False
@@ -1491,45 +1498,209 @@ class PersianG2pTinyAdapter:
             self._ezafe_session = None
         return self._ezafe_session
 
-    def _predict_ezafe_onnx_scores(self, tokens: list[str]) -> list[float] | None:
-        """Run optional ONNX Ezafe scorer returning per-token probabilities, or None on fallback."""
+    def _get_ezafe_tokenizer(self) -> Any:
+        """Lazily load SentencePiece/HF tokenizer.json for abreza/persian-ezafe-albert."""
+        if self._ezafe_tokenizer is not None or self._ezafe_tokenizer_attempted:
+            return self._ezafe_tokenizer
+        self._ezafe_tokenizer_attempted = True
+        tok_path = self.ezafe_tokenizer_path
+        if tok_path is None and self.ezafe_onnx_path is not None:
+            for cand in (
+                self.ezafe_onnx_path.parent / "tokenizer.json",
+                self.ezafe_onnx_path.parent.parent / "tokenizer.json",
+            ):
+                if cand.is_file():
+                    tok_path = cand
+                    break
+        if tok_path is None or not tok_path.is_file():
+            return None
+        try:
+            tok_mod = importlib.import_module("tokenizers")
+            tok_cls = getattr(tok_mod, "Tokenizer", None)
+            if tok_cls is not None and callable(getattr(tok_cls, "from_file", None)):
+                self._ezafe_tokenizer = tok_cls.from_file(str(tok_path))
+        except Exception:
+            self._ezafe_tokenizer = None
+        return self._ezafe_tokenizer
+
+    def _tokenize_ezafe_subwords_with_source(
+        self, tokens: list[str]
+    ) -> tuple[list[int], list[int], list[int], list[int | None], bool]:
+        """Tokenize words via real SentencePiece/HF ``word_ids()`` or deterministic fallback.
+
+        Returns ``(input_ids, attention_mask, token_type_ids, first_subword_idx_per_word,
+        used_real_tokenizer)``.
+        """
+        tok = self._get_ezafe_tokenizer()
+        if tok is not None:
+            ids: list[int] | None = None
+            mask: list[int] | None = None
+            type_ids: list[int] | None = None
+            raw_word_ids: Sequence[int | None] | None = None
+
+            encode_fn = getattr(tok, "encode", None)
+            if callable(encode_fn):
+                try:
+                    enc = encode_fn(tokens, is_pretokenized=True)
+                    enc_ids = getattr(enc, "ids", None)
+                    enc_wids = getattr(enc, "word_ids", None)
+                    if callable(enc_wids):
+                        enc_wids = enc_wids()
+                    if enc_ids is not None and enc_wids is not None:
+                        ids = [int(x) for x in enc_ids]
+                        enc_mask = getattr(enc, "attention_mask", None)
+                        mask = (
+                            [int(x) for x in enc_mask] if enc_mask is not None else [1] * len(ids)
+                        )
+                        enc_types = getattr(enc, "type_ids", None)
+                        type_ids = (
+                            [int(x) for x in enc_types]
+                            if enc_types is not None
+                            else [0] * len(ids)
+                        )
+                        raw_word_ids = list(enc_wids)
+                except TypeError:
+                    pass
+
+            if ids is None and callable(tok):
+                batch = tok(tokens, is_split_into_words=True)
+                raw_ids = (
+                    batch["input_ids"]
+                    if isinstance(batch, dict)
+                    else getattr(batch, "input_ids", None)
+                )
+                if raw_ids is not None:
+                    # Unwrap single-element batch [[...]] if returned
+                    if raw_ids and isinstance(raw_ids[0], list):
+                        ids = [int(x) for x in raw_ids[0]]
+                    else:
+                        ids = [int(x) for x in raw_ids]
+                    raw_mask = (
+                        batch.get("attention_mask")
+                        if isinstance(batch, dict)
+                        else getattr(batch, "attention_mask", None)
+                    )
+                    if raw_mask is not None:
+                        flat_mask = (
+                            raw_mask[0]
+                            if raw_mask and isinstance(raw_mask[0], list)
+                            else raw_mask
+                        )
+                        mask = [int(x) for x in flat_mask]
+                    else:
+                        mask = [1] * len(ids)
+                    raw_types = (
+                        batch.get("token_type_ids")
+                        if isinstance(batch, dict)
+                        else getattr(batch, "token_type_ids", None)
+                    )
+                    if raw_types is not None:
+                        flat_types = (
+                            raw_types[0]
+                            if raw_types and isinstance(raw_types[0], list)
+                            else raw_types
+                        )
+                        type_ids = [int(x) for x in flat_types]
+                    else:
+                        type_ids = [0] * len(ids)
+                    wids_attr = getattr(batch, "word_ids", None)
+                    if callable(wids_attr):
+                        raw_word_ids = list(wids_attr())
+                    elif isinstance(batch, dict) and "word_ids" in batch:
+                        w_raw = batch["word_ids"]
+                        raw_word_ids = list(
+                            w_raw[0] if w_raw and isinstance(w_raw[0], list) else w_raw
+                        )
+
+            if (
+                ids is not None
+                and mask is not None
+                and type_ids is not None
+                and raw_word_ids is not None
+            ):
+                first_subword: list[int | None] = [None] * len(tokens)
+                for sub_idx, w_id in enumerate(raw_word_ids):
+                    if (
+                        w_id is not None
+                        and 0 <= int(w_id) < len(tokens)
+                        and first_subword[int(w_id)] is None
+                    ):
+                        first_subword[int(w_id)] = sub_idx
+                return ids, mask, type_ids, first_subword, True
+
+        # Deterministic fallback when no SentencePiece/HF tokenizer.json is available.
+        fallback_ids = [
+            (sum((idx + 1) * ord(ch) for idx, ch in enumerate(word)) % 30000) + 1
+            for word in tokens
+        ]
+        n = len(fallback_ids)
+        return fallback_ids, [1] * n, [0] * n, list(range(n)), False
+
+    def _tokenize_ezafe_subwords(
+        self, tokens: list[str]
+    ) -> tuple[list[int], list[int], list[int], list[int | None]]:
+        """Tokenize words via real SentencePiece/HF ``word_ids()`` or deterministic fallback."""
+        ids, mask, type_ids, first_subword, _ = self._tokenize_ezafe_subwords_with_source(tokens)
+        return ids, mask, type_ids, first_subword
+
+    def _predict_ezafe_onnx_scores(self, tokens: list[str]) -> list[float | None] | None:
+        """Run optional ONNX Ezafe scorer returning per-word probabilities (or None per word)."""
         sess = self._get_ezafe_onnx_session()
         if sess is None or len(tokens) < 2:
             return None
         try:
             import math as _math
 
-            token_ids = [
-                (sum((idx + 1) * ord(ch) for idx, ch in enumerate(tok)) % 30000) + 1
-                for tok in tokens
-            ]
-            mask = [1] * len(token_ids)
             in_names = [inp.name for inp in sess.get_inputs()]
-            feed: dict[str, Any] = {}
+            token_ids, mask, type_ids, first_subword, used_real_tokenizer = (
+                self._tokenize_ezafe_subwords_with_source(tokens)
+            )
+            requires_type_ids = any(
+                "type" in name.lower() or "segment" in name.lower() for name in in_names
+            )
+            if not used_real_tokenizer and (
+                requires_type_ids or self.ezafe_tokenizer_path is not None
+            ):
+                # Never feed hashed IDs + synthetic token_type_ids to a BERT/ALBERT Ezafe model.
+                return None
+
             ids_val: Any = [token_ids]
             mask_val: Any = [mask]
+            type_val: Any = [type_ids]
             if _np_mod is not None:
                 ids_val = _np_mod.asarray([token_ids], dtype=_np_mod.int64)
                 mask_val = _np_mod.asarray([mask], dtype=_np_mod.int64)
-            if in_names:
-                feed[in_names[0]] = ids_val
-                if len(in_names) > 1 and "mask" in in_names[1].lower():
-                    feed[in_names[1]] = mask_val
+                type_val = _np_mod.asarray([type_ids], dtype=_np_mod.int64)
+            feed = _bind_transformer_inputs(
+                in_names,
+                ids_val=ids_val,
+                mask_val=mask_val,
+                type_val=type_val if used_real_tokenizer else None,
+            )
             outputs = sess.run(None, feed)
             if not outputs:
                 return None
             logits = outputs[0]
             seq_logits = logits[0] if len(logits) == 1 else logits
-            scores: list[float] = []
-            for idx in range(min(len(tokens), len(seq_logits))):
-                row = seq_logits[idx]
+            scores: list[float | None] = []
+            for sub_idx in first_subword:
+                if sub_idx is None or sub_idx < 0 or sub_idx >= len(seq_logits):
+                    scores.append(None)
+                    continue
+                row = seq_logits[sub_idx]
                 if hasattr(row, "__len__") and len(row) >= 2:
                     l0, l1 = float(row[0]), float(row[1])
+                    if not (_math.isfinite(l0) and _math.isfinite(l1)):
+                        scores.append(None)
+                        continue
                     m = max(l0, l1)
                     e0, e1 = _math.exp(l0 - m), _math.exp(l1 - m)
                     scores.append(e1 / (e0 + e1))
                 else:
                     raw_val = float(row[0] if hasattr(row, "__len__") else row)
+                    if not _math.isfinite(raw_val):
+                        scores.append(None)
+                        continue
                     scores.append(1.0 / (1.0 + _math.exp(-max(-30.0, min(30.0, raw_val)))))
             return scores
         except Exception:
@@ -1561,6 +1732,11 @@ class PersianG2pTinyAdapter:
                 continue
 
             cur_base = _ALL_DIACRITICS_RE.sub("", cur)
+            word_onnx_score = (
+                onnx_scores[idx]
+                if (onnx_scores is not None and idx < len(onnx_scores))
+                else None
+            )
             if cur.endswith((KASRA, "\u0647\u0654", f"\u0647{ZWNJ}\u06cc")):
                 candidates.append(
                     {
@@ -1570,11 +1746,11 @@ class PersianG2pTinyAdapter:
                         "explicit": True,
                         "suggested_form": cur,
                         "confidence": 1.0,
-                        "backend": "onnx_ezafe" if onnx_scores is not None else "pure_python",
+                        "backend": "onnx_ezafe" if word_onnx_score is not None else "pure_python",
                     }
                 )
-            elif onnx_scores is not None and idx < len(onnx_scores):
-                prob = onnx_scores[idx]
+            elif word_onnx_score is not None:
+                prob = word_onnx_score
                 if prob >= 0.5 and nxt not in _NON_EZAFE_FOLLOWERS:
                     if cur_base.endswith("ه") and not _is_pronounced_final_heh(cur_base):
                         suggested = f"{cur_base}\u0654"
@@ -2640,4 +2816,201 @@ def lint_persian_tts_delivery(
             "estimated_duration_s": est_dur_s,
             "measured_cps": measured_cps,
         },
+    }
+
+
+def _bind_transformer_inputs(
+    in_names: Sequence[str],
+    *,
+    ids_val: Any,
+    mask_val: Any,
+    type_val: Any = None,
+) -> dict[str, Any]:
+    """Bind named transformer ONNX inputs first; fall back positionally only if IDs unbound."""
+    feed: dict[str, Any] = {}
+    ids_bound = False
+    for name in in_names:
+        low = name.lower()
+        if "input_ids" in low or low in {"ids", "tokens"}:
+            feed[name] = ids_val
+            ids_bound = True
+        elif "mask" in low:
+            feed[name] = mask_val
+        elif type_val is not None and ("type" in low or "segment" in low):
+            feed[name] = type_val
+    if not ids_bound:
+        for name in in_names:
+            if name not in feed:
+                feed[name] = ids_val
+                break
+    return feed
+
+
+def build_homograph_span_prompt(words: Sequence[str], target_index: int) -> str:
+    """Wrap the target Persian homograph in ``<w>...</w>`` span markers (Den4ikAI/ruaccent)."""
+    raw_words = [str(w).strip() for w in words]
+    if not raw_words:
+        raise ValueError("words must be non-empty")
+    if isinstance(target_index, bool) or not (0 <= int(target_index) < len(raw_words)):
+        raise ValueError(
+            f"target_index={target_index!r} out of bounds for {len(raw_words)} words"
+        )
+    idx = int(target_index)
+    if not raw_words[idx]:
+        raise ValueError(f"words[{idx}] must be non-blank")
+    marked = [f"<w>{w}</w>" if i == idx else w for i, w in enumerate(raw_words) if w]
+    return " ".join(marked)
+
+
+def score_homograph_context_overlap(
+    sentence_words: Sequence[str],
+    candidate_context_counts: Sequence[dict[str, float]],
+) -> tuple[int | None, list[float]]:
+    """Length-normalized weighted context overlap with raw-overlap tiebreak (Piper-LCA/HomoRich)."""
+    if not candidate_context_counts:
+        return None, []
+    ctx = [normalize_persian(str(w)).strip(_EDGE_PUNCT) for w in sentence_words if str(w).strip()]
+    ctx_set = {w for w in ctx if w and w not in _HOMOFAST_STOPWORDS}
+    scores: list[float] = []
+    ranked: list[tuple[float, int, int]] = []
+    for cand_idx, weights in enumerate(candidate_context_counts):
+        norm_weights: dict[str, float] = {}
+        for raw_k, raw_v in weights.items():
+            norm_k = normalize_persian(str(raw_k)).strip(_EDGE_PUNCT)
+            w_val = float(raw_v)
+            if not norm_k or not math.isfinite(w_val) or w_val <= 0.0:
+                continue
+            norm_weights[norm_k] = norm_weights.get(norm_k, 0.0) + w_val
+        total_w = sum(norm_weights.values())
+        if total_w <= 0.0:
+            scores.append(0.0)
+            continue
+        matched_w = sum(norm_weights[w] for w in ctx_set if w in norm_weights)
+        raw_hits = sum(1 for w in ctx_set if w in norm_weights)
+        norm_score = matched_w / total_w
+        scores.append(round(norm_score, 6))
+        if raw_hits > 0:
+            ranked.append((norm_score, raw_hits, cand_idx))
+    if not ranked:
+        return None, scores
+    ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    if len(ranked) > 1 and ranked[0][:2] == ranked[1][:2]:
+        return None, scores
+    return ranked[0][2], scores
+
+
+def disambiguate_homograph_onnx(
+    words: Sequence[str],
+    target_index: int,
+    candidates: Sequence[str],
+    *,
+    session: Any,
+    tokenizer: Any = None,
+) -> dict[str, Any] | None:
+    """Run opt-in ``<w>target</w>`` ONNX cross-encoder homograph classification (ruaccent).
+
+    Requires a model-compatible tokenizer (returns ``None`` if absent; never feeds hashed IDs).
+    """
+    if session is None or not callable(getattr(session, "run", None)) or not candidates:
+        return None
+    prompt = build_homograph_span_prompt(words, target_index)
+    if tokenizer is None:
+        return None
+
+    input_ids: list[int] | None = None
+    mask: list[int] | None = None
+    type_ids: list[int] | None = None
+
+    encode_fn = getattr(tokenizer, "encode", None)
+    if callable(encode_fn):
+        enc = encode_fn(prompt)
+        enc_ids = getattr(enc, "ids", None)
+        if enc_ids is not None:
+            input_ids = [int(x) for x in enc_ids]
+            enc_mask = getattr(enc, "attention_mask", None)
+            mask = [int(x) for x in enc_mask] if enc_mask is not None else [1] * len(input_ids)
+            enc_types = getattr(enc, "type_ids", None)
+            type_ids = (
+                [int(x) for x in enc_types] if enc_types is not None else [0] * len(input_ids)
+            )
+    if input_ids is None and callable(tokenizer):
+        batch = tokenizer(prompt)
+        raw_ids = (
+            batch["input_ids"] if isinstance(batch, dict) else getattr(batch, "input_ids", None)
+        )
+        if raw_ids is not None:
+            flat_ids = raw_ids[0] if raw_ids and isinstance(raw_ids[0], list) else raw_ids
+            input_ids = [int(x) for x in flat_ids]
+            raw_mask = (
+                batch.get("attention_mask")
+                if isinstance(batch, dict)
+                else getattr(batch, "attention_mask", None)
+            )
+            if raw_mask is not None:
+                flat_mask = (
+                    raw_mask[0] if raw_mask and isinstance(raw_mask[0], list) else raw_mask
+                )
+                mask = [int(x) for x in flat_mask]
+            else:
+                mask = [1] * len(input_ids)
+            raw_types = (
+                batch.get("token_type_ids")
+                if isinstance(batch, dict)
+                else getattr(batch, "token_type_ids", None)
+            )
+            if raw_types is not None:
+                flat_types = (
+                    raw_types[0] if raw_types and isinstance(raw_types[0], list) else raw_types
+                )
+                type_ids = [int(x) for x in flat_types]
+            else:
+                type_ids = [0] * len(input_ids)
+
+    if not input_ids or mask is None:
+        return None
+    if type_ids is None:
+        type_ids = [0] * len(input_ids)
+
+    in_names = [inp.name for inp in session.get_inputs()]
+    ids_val: Any = (
+        _np_mod.asarray([input_ids], dtype=_np_mod.int64) if _np_mod is not None else [input_ids]
+    )
+    mask_val: Any = (
+        _np_mod.asarray([mask], dtype=_np_mod.int64) if _np_mod is not None else [mask]
+    )
+    type_val: Any = (
+        _np_mod.asarray([type_ids], dtype=_np_mod.int64) if _np_mod is not None else [type_ids]
+    )
+    feed = _bind_transformer_inputs(
+        in_names,
+        ids_val=ids_val,
+        mask_val=mask_val,
+        type_val=type_val,
+    )
+    outputs = session.run(None, feed)
+    if not outputs:
+        return None
+    raw_logits = outputs[0]
+    row = (
+        raw_logits[0]
+        if len(raw_logits) == 1 and hasattr(raw_logits[0], "__len__")
+        else raw_logits
+    )
+    if not hasattr(row, "__len__") or len(row) != len(candidates):
+        return None
+    n_cands = len(candidates)
+    vals = [float(row[i]) for i in range(n_cands)]
+    if not all(math.isfinite(v) for v in vals):
+        return None
+    max_v = max(vals)
+    exps = [math.exp(v - max_v) for v in vals]
+    total_e = sum(exps) or 1.0
+    probs = [e / total_e for e in exps]
+    best_idx = max(range(n_cands), key=lambda i: probs[i])
+    return {
+        "prompt": prompt,
+        "selected_index": best_idx,
+        "selected_candidate": str(candidates[best_idx]),
+        "confidence": round(probs[best_idx], 4),
+        "probabilities": [round(p, 4) for p in probs],
     }

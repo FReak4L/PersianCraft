@@ -93,6 +93,8 @@ class MediaExpectations:
     caption_eof_tolerance_s: float = CAPTION_EOF_TOLERANCE_S
     caption_bboxes: Sequence[dict[str, Any]] | None = None
     hud_bboxes: Sequence[dict[str, Any]] | None = None
+    face_bboxes: Sequence[dict[str, Any]] | None = None
+    min_chin_clearance_px: int = 24
     safe_zone_rect: dict[str, int] | None = None
     check_scene_pacing: bool = False
     max_static_shot_s: float = 4.0
@@ -1300,6 +1302,24 @@ def _measure_checks(
                     layout["overlap_ok"],
                 )
             )
+    if expect.face_bboxes is not None and expect.caption_bboxes is not None:
+        from persiancraft.providers.media.reframe import check_face_caption_collision
+
+        face_qa = check_face_caption_collision(
+            expect.face_bboxes,
+            expect.caption_bboxes,
+            frame_height=max(1, int(expect.height)),
+            min_chin_clearance_px=max(0, int(expect.min_chin_clearance_px)),
+        )
+        checks.append(
+            _check(
+                "face_caption_collision",
+                len(face_qa["collisions"]),
+                0,
+                "==",
+                face_qa["ok"],
+            )
+        )
     if expect.check_scene_pacing:
         pacing = measure_scene_pacing(path, duration_s=video_dur)
         if pacing.get("skipped"):
