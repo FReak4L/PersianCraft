@@ -20,7 +20,16 @@
  */
 
 import { DEPTH_PLANES } from "./proj3d.mjs";
-import { finiteClamp, safePlainObject, safeString, sanitizeCssColor, sanitizeText } from "./safe_props.mjs";
+import {
+  finiteClamp,
+  safePlainObject,
+  safeString,
+  sanitizeCssColor,
+  sanitizeFontFamily,
+  sanitizeText,
+} from "./safe_props.mjs";
+
+export { sanitizeFontFamily };
 
 export const SUPPORTED_PLACEMENT_MODES = Object.freeze([
   "lower_safe_center",
@@ -59,61 +68,6 @@ export const PLACEMENT_MODE_SPECS = Object.freeze({
 });
 
 const RTL_CHAR_RE = /[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]/;
-
-const ALLOWED_FONT_FAMILIES = new Set([
-  "vazirmatn",
-  "lalezar",
-  "jetbrains mono",
-  "ibm plex mono",
-  "ibm plex sans arabic",
-  "handjet",
-  "montserrat",
-  "inter",
-  "playfair display",
-  "noto sans arabic",
-  "noto naskh arabic",
-  "shabnam",
-  "sahel",
-  "estedad",
-  "samim",
-  "gulzar",
-  "amiri",
-  "marhey",
-  "baloo bhaijaan 2",
-  "rubik",
-  "mikhak",
-  "changa",
-  "tahoma",
-  "system-ui",
-  "sans-serif",
-  "serif",
-  "monospace",
-  "ui-monospace",
-]);
-
-const UNSAFE_FONT_RE = /[;{}<>\\]|url\s*\(|expression\s*\(|@import|javascript:|[\r\n\0]/i;
-
-/**
- * Sanitize a CSS font-family stack against the strict PersianCraft allowlist
- * so malformed inputs never collapse Canvas2D `ctx.font` to `10px sans-serif`.
- */
-export function sanitizeFontFamily(rawFont, fallback = "Lalezar, Vazirmatn, sans-serif") {
-  if (typeof rawFont !== "string") return fallback;
-  const trimmed = rawFont.trim();
-  if (!trimmed || trimmed.length > 160 || UNSAFE_FONT_RE.test(trimmed)) return fallback;
-  const parts = trimmed
-    .split(",")
-    .map((p) => p.trim())
-    .filter(Boolean);
-  if (parts.length === 0 || parts.length > 8) return fallback;
-  const out = [];
-  for (const token of parts) {
-    const clean = token.replace(/^['"]|['"]$/g, "").trim();
-    if (!clean || !ALLOWED_FONT_FAMILIES.has(clean.toLowerCase())) return fallback;
-    out.push(clean.includes(" ") ? `"${clean}"` : clean);
-  }
-  return out.join(", ");
-}
 
 function rectIntersectionArea(a, b) {
   if (!a || !b) return 0;
@@ -537,7 +491,11 @@ export function renderBehindSubjectDepthText(ctx, depthTextCfg, opts = {}) {
       110,
     ),
   );
-  const fontFamily = sanitizeFontFamily(cfg.font_family, "Lalezar, Vazirmatn, sans-serif");
+  // Lalezar lacks ZWNJ (\u200C); automatically prefer Vazirmatn when ZWNJ is present
+  const defaultBehindFont = text.includes("\u200C")
+    ? "Vazirmatn, sans-serif"
+    : "Lalezar, Vazirmatn, sans-serif";
+  const fontFamily = sanitizeFontFamily(cfg.font_family, defaultBehindFont);
 
   ctx.save();
   const baseAlpha = Number.isFinite(Number(ctx.globalAlpha)) ? Number(ctx.globalAlpha) : 1;

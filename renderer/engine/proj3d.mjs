@@ -9,7 +9,15 @@
  */
 
 import { computeBeerLambertHaze, mixOklabHex } from "./lighting_rig.mjs";
-import { LIMITS, finiteClamp, safePlainObject, safeString, sanitizeCssColor } from "./safe_props.mjs";
+import {
+  LIMITS,
+  finiteClamp,
+  safePlainObject,
+  safeString,
+  sanitizeCssColor,
+  sanitizeFontFamily,
+  sanitizeText,
+} from "./safe_props.mjs";
 
 export const DEPTH_PLANES = Object.freeze({
   SKY: -400,
@@ -776,7 +784,7 @@ function makeBoxMesh(cx, cy, cz, sx, sy, sz, color, tileSize = STAGE_TILE_SIZE) 
  * Stage box layouts (`[cx, cy, cz, sx, sy, sz, color]`). Every pair of boxes is disjoint (touching
  * faces allowed): bars/mics sit ON their pedestal/desk, walls abut instead of interpenetrating.
  */
-function stageBoxSpecs(stageId, accentColor, primaryColor) {
+function stageBoxSpecs(stageId, accentColor, primaryColor, stageOpts = {}) {
   if (stageId === "podcast_couch_3d") {
     return [
       [0, 32, -136, 278, 64, 98, "#334155"], // couch base   x[-139,139] y[0,64]   z[-185,-87]
@@ -799,10 +807,21 @@ function stageBoxSpecs(stageId, accentColor, primaryColor) {
   }
   if (stageId === "chart_arena_3d") {
     const specs = [[0, 8, -165, 450, 16, 110, "#1e293b"]]; // arena pedestal y[0,16]
-    const heights = [75, 125, 105, 185, 245];
-    for (let i = 0; i < heights.length; i += 1) {
-      const bh = heights[i];
-      const col = i === heights.length - 1 ? accentColor : primaryColor;
+    const baseHeights =
+      Array.isArray(stageOpts.barHeights) && stageOpts.barHeights.length >= 5
+        ? stageOpts.barHeights.slice(0, 5).map((h, i) => finiteClamp(h, 24, 300, [75, 125, 105, 185, 245][i]))
+        : [75, 125, 105, 185, 245];
+    const growthArr = Array.isArray(stageOpts.barGrowth) ? stageOpts.barGrowth : null;
+    const growthScalar =
+      !growthArr && stageOpts.barGrowth !== undefined && Number.isFinite(Number(stageOpts.barGrowth))
+        ? finiteClamp(stageOpts.barGrowth, 0.12, 1.35, 1.0)
+        : 1.0;
+    const barColors = Array.isArray(stageOpts.barColors) ? stageOpts.barColors : null;
+    for (let i = 0; i < baseHeights.length; i += 1) {
+      const gMul = growthArr ? finiteClamp(growthArr[i] ?? 1.0, 0.12, 1.35, 1.0) : growthScalar;
+      const bh = Math.max(16, Number((baseHeights[i] * gMul).toFixed(2)));
+      const fallbackCol = i === baseHeights.length - 1 ? accentColor : primaryColor;
+      const col = barColors && barColors[i] ? sanitizeCssColor(barColors[i], fallbackCol) : fallbackCol;
       specs.push([(i - 2) * 86, 16 + bh * 0.5, -165, 56, bh, 56, col]); // bar ON the pedestal
     }
     return specs;
@@ -943,7 +962,7 @@ function buildArchitecturalStageObjects(stageId, accentColor, primaryColor, tile
   return null;
 }
 
-function buildStageGeometry3D(stageId, accentColor = "#f59e0b", primaryColor = "#38bdf8") {
+function buildStageGeometry3D(stageId, accentColor = "#f59e0b", primaryColor = "#38bdf8", stageOpts = {}) {
   const isArchStage =
     stageId === "cyber_lab_3d" ||
     stageId === "courtroom_3d" ||
@@ -951,7 +970,7 @@ function buildStageGeometry3D(stageId, accentColor = "#f59e0b", primaryColor = "
     stageId === "space_bridge_3d";
   const maxStageFaces = isArchStage ? Math.min(160, LIMITS.MAX_3D_FACES) : LIMITS.MAX_3D_FACES;
   const maxStageVerts = isArchStage ? Math.min(320, LIMITS.MAX_3D_VERTS) : LIMITS.MAX_3D_VERTS;
-  const specs = isArchStage ? null : stageBoxSpecs(stageId, accentColor, primaryColor);
+  const specs = isArchStage ? null : stageBoxSpecs(stageId, accentColor, primaryColor, stageOpts);
 
   // Tile as finely as the LIMITS.MAX_3D_VERTS / MAX_3D_FACES budget allows
   let tile = STAGE_TILE_SIZE;
@@ -1008,7 +1027,7 @@ export function buildStage3DDrawList(stageId, cam, opts = {}) {
       ? finiteClamp(rawHazeDensity, 0, 0.02, 0)
       : 0;
   const applyDepthHaze = Boolean(hazeHex && hazeHex.startsWith("#") && hazeDensity > 0);
-  const geom = buildStageGeometry3D(key, accent, primary);
+  const geom = buildStageGeometry3D(key, accent, primary, opts);
 
   const objects = geom.objects.map((obj, objIndex) => {
     const polys = [];
@@ -1185,5 +1204,734 @@ export function renderStage3D(ctx, stageId, cam, opts = {}) {
     vertexCount: plan.vertexCount,
     proxyOrder,
     sequence: items.map((it) => (it.kind === "stage" ? `stage:${it.index}` : `proxy:${it.id}`)),
+  };
+}
+
+/* ---------- 3D World-Space Typography & Volumetric World VFX (PR C3c) ---------- */
+
+const RTL_WORLD_RE = /[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]/;
+
+export const SUPPORTED_WORLD_TEXT_STYLES = Object.freeze([
+  "holo_panel",
+  "floating_kpi",
+  "extruded_sign",
+  "floor_neon",
+]);
+
+export const SUPPORTED_WORLD_VFX_3D = Object.freeze([
+  "starfield_3d",
+  "accretion_ring_3d",
+  "floating_coins_3d",
+  "data_nodes_3d",
+  "volumetric_beams_3d",
+  "sparks_3d",
+  "orbital_rings_3d",
+]);
+
+function hash3DUnit(seed) {
+  let x = (Math.trunc(seed) | 0) + 0x9e3779b9;
+  x = Math.imul(x ^ (x >>> 16), 0x85ebca6b);
+  x = Math.imul(x ^ (x >>> 13), 0xc2b2ae35);
+  return ((x ^ (x >>> 16)) >>> 0) / 4294967296;
+}
+
+function drawWorldRoundedRect(ctx, x, y, w, h, r) {
+  const rad = Math.max(0, Math.min(r, w * 0.5, h * 0.5));
+  ctx.beginPath();
+  if (typeof ctx.roundRect === "function") {
+    ctx.roundRect(x, y, w, h, rad);
+  } else {
+    ctx.rect(x, y, w, h);
+  }
+}
+
+/**
+ * Compute tight world-space AABB `{ min, max }` for a 3D world-space text sign so it can be
+ * depth-interleaved cleanly with `stage_3d` architecture, 3D stickmen, and `polytope_4d`.
+ */
+export function computeWorldTextBounds3D(item, opts = {}) {
+  const cfg = safePlainObject(item);
+  const timeSec = finiteClamp(opts.timeMs ?? 0, 0, 3_600_000, 0) / 1000;
+  const idx = Math.round(finiteClamp(opts.index ?? 0, 0, 64, 0));
+  const floatAmp = finiteClamp(cfg.float_amp ?? cfg.floatAmp ?? 6, 0, 60, 6);
+  const floatFreq = finiteClamp(cfg.float_freq ?? cfg.floatFreq ?? 1.8, 0, 12, 1.8);
+  const wx = finiteClamp(cfg.x ?? 0, -4000, 4000, 0);
+  const wy = finiteClamp(cfg.y ?? 180, -2000, 4000, 180) + Math.sin(timeSec * floatFreq + idx * 1.37) * floatAmp;
+  const wz = finiteClamp(cfg.z ?? -120, -4000, 4000, -120);
+  const worldSize = finiteClamp(cfg.size ?? cfg.world_size ?? 34, 12, 160, 34);
+  const textLen = Math.max(2, sanitizeText(cfg.text, 64).length);
+  const hw = Math.min(260, Math.max(36, worldSize * textLen * 0.34));
+  const hh = Math.max(18, worldSize * 0.85);
+  return {
+    center: { x: wx, y: wy, z: wz },
+    min: { x: wx - hw, y: wy - hh, z: wz - 6 },
+    max: { x: wx + hw, y: wy + hh, z: wz + 6 },
+  };
+}
+
+/**
+ * Render one or more true 3D world-space Persian/numeric signs (`holo_panel`, `floating_kpi`,
+ * `extruded_sign`, `floor_neon`) projected through the 6-DOF `camera3D` with Beer-Lambert aerial
+ * haze, perspective scale, optional 3D tilt/yaw shear, ZWNJ-safe `Vazirmatn` font stack,
+ * zero `shadowBlur`, and 100% deterministic Seek Parity.
+ */
+export function renderWorldText3D(ctx, itemsInput, cam, opts = {}) {
+  if (!cam) {
+    return { renderedCount: 0, items: [] };
+  }
+  const rawList = Array.isArray(itemsInput)
+    ? itemsInput.slice(0, 12)
+    : itemsInput && typeof itemsInput === "object"
+      ? [itemsInput]
+      : [];
+  if (rawList.length === 0) {
+    return { renderedCount: 0, items: [] };
+  }
+
+  const timeMs = Math.max(0, finiteClamp(opts.timeMs ?? 0, 0, 3_600_000, 0));
+  const motionTimeMs = Math.max(0, finiteClamp(opts.motionTimeMs ?? timeMs, 0, 3_600_000, timeMs));
+  const hazeHex = sanitizeCssColor(opts.hazeColor ?? opts.lighting?.hazeHex, null);
+  const rawHazeDensity = opts.hazeDensity ?? opts.lighting?.hazeDensity;
+  const hazeDensity =
+    hazeHex && rawHazeDensity !== undefined && Number.isFinite(Number(rawHazeDensity))
+      ? finiteClamp(rawHazeDensity, 0, 0.02, 0)
+      : 0;
+  const applyDepthHaze = Boolean(hazeHex && hazeHex.startsWith("#") && hazeDensity > 0);
+  const defaultAccent = sanitizeCssColor(opts.accentColor, "#f59e0b");
+  const defaultPrimary = sanitizeCssColor(opts.primaryColor, "#38bdf8");
+
+  const resolved = [];
+  for (let i = 0; i < rawList.length; i += 1) {
+    const cfg = safePlainObject(rawList[i]);
+    const text = sanitizeText(cfg.text, 64);
+    if (!text) continue;
+    const startMs = finiteClamp(cfg._resolvedStartMs ?? cfg.t_ms ?? cfg.start_ms ?? 0, 0, 3_600_000, 0);
+    const hasEnd = cfg.end_ms !== undefined && cfg.end_ms !== null && Number.isFinite(Number(cfg.end_ms));
+    const endMs = hasEnd ? finiteClamp(cfg.end_ms, startMs + 60, 3_600_000, 3_600_000) : Infinity;
+    if (timeMs < startMs || timeMs > endMs) continue;
+
+    const popDur = finiteClamp(cfg.pop_duration_ms ?? cfg.popDurationMs ?? 320, 80, 2000, 320);
+    const enterT = finiteClamp((timeMs - startMs) / popDur, 0, 1, 1);
+    // Smooth analytical overshoot spring (0 -> 1.06 -> 1.0)
+    const c1 = 1.45;
+    const c3 = c1 + 1;
+    const popScale = enterT >= 1 ? 1 : Math.max(0.05, 1 + c3 * Math.pow(enterT - 1, 3) + c1 * Math.pow(enterT - 1, 2));
+    const exitFade = Number.isFinite(endMs) && endMs - timeMs < 180 ? finiteClamp((endMs - timeMs) / 180, 0, 1, 1) : 1;
+    const baseOpacity = finiteClamp(cfg.opacity ?? 0.96, 0, 1, 0.96) * Math.min(1, enterT * 2.2) * exitFade;
+    if (baseOpacity <= 0.02) continue;
+
+    const bounds = computeWorldTextBounds3D(cfg, { timeMs: motionTimeMs, index: i });
+    const camPt = worldToCamera3D(bounds.center, cam);
+    if (camPt.z < cam.zNear) continue;
+    const proj = projectCameraPoint3D(camPt, cam);
+    const rawStyle = safeString(cfg.style, "holo_panel").toLowerCase();
+    const style = SUPPORTED_WORLD_TEXT_STYLES.includes(rawStyle) ? rawStyle : "holo_panel";
+
+    resolved.push({
+      index: i,
+      id: safeString(cfg.id, `wtxt_${i}`),
+      cfg,
+      text,
+      subtext: sanitizeText(cfg.subtext ?? cfg.label, 48),
+      style,
+      camPt,
+      proj,
+      popScale,
+      opacity: baseOpacity,
+      depth: camPt.z,
+    });
+  }
+
+  // Far-to-near painter order within this batch
+  resolved.sort((a, b) => b.depth - a.depth);
+  const reports = [];
+
+  for (const item of resolved) {
+    const { cfg, text, subtext, style, proj, popScale, opacity, depth } = item;
+    const worldSize = finiteClamp(cfg.size ?? cfg.world_size ?? 34, 12, 160, 34);
+    const pxSize = Math.round(finiteClamp(worldSize * proj.scale, 14, 150, 34));
+    const isRtl = RTL_WORLD_RE.test(text) || RTL_WORLD_RE.test(subtext);
+    const defaultFont = text.includes("\u200C") || isRtl ? "Vazirmatn, sans-serif" : "Vazirmatn, sans-serif";
+    const fontFamily = sanitizeFontFamily(cfg.font_family ?? cfg.fontFamily, defaultFont);
+
+    let fillColor = sanitizeCssColor(cfg.color, "#f8fafc");
+    let accentColor = sanitizeCssColor(cfg.accent_color ?? cfg.accentColor, style === "floating_kpi" ? defaultAccent : defaultPrimary);
+    const bgColor = sanitizeCssColor(cfg.bg_color ?? cfg.bgColor, "rgba(2, 6, 23, 0.78)");
+
+    if (applyDepthHaze && fillColor.startsWith("#")) {
+      const ha = computeBeerLambertHaze(depth, hazeDensity);
+      if (ha > 0.005) {
+        fillColor = mixOklabHex(fillColor, hazeHex, ha * 0.42);
+      }
+    }
+    if (applyDepthHaze && accentColor.startsWith("#")) {
+      const ha = computeBeerLambertHaze(depth, hazeDensity);
+      if (ha > 0.005) {
+        accentColor = mixOklabHex(accentColor, hazeHex, ha * 0.35);
+      }
+    }
+
+    const yawDeg = finiteClamp(cfg.yaw_deg ?? cfg.yawDeg ?? 0, -55, 55, 0);
+    const tiltDeg = finiteClamp(cfg.tilt_deg ?? cfg.tiltDeg ?? 0, -28, 28, 0);
+    const yawRad = (yawDeg * Math.PI) / 180;
+    const tiltRad = (tiltDeg * Math.PI) / 180;
+    const foreshortenX = Math.max(0.42, Math.cos(yawRad));
+    const skewY = Math.sin(yawRad) * 0.18;
+    const clampToViewport = cfg.clamp_to_viewport !== false;
+    const maxTextW = Math.max(120, Math.round(cam.width * 0.62));
+    let drawX = proj.x;
+    const drawY = proj.y;
+
+    if (ctx && typeof ctx.fillText === "function") {
+      ctx.save();
+      const prevA = Number.isFinite(Number(ctx.globalAlpha)) ? Number(ctx.globalAlpha) : 1;
+      ctx.globalAlpha = prevA * opacity;
+      try {
+        ctx.direction = isRtl ? "rtl" : "ltr";
+      } catch {
+        // Minimal mock context
+      }
+      ctx.font = `900 ${pxSize}px ${fontFamily}`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.lineJoin = "round";
+
+      const rawMainW =
+        typeof ctx.measureText === "function"
+          ? Number(ctx.measureText(text)?.width) || text.length * pxSize * 0.58
+          : text.length * pxSize * 0.58;
+      const subSizeEst = subtext ? Math.max(12, Math.round(pxSize * 0.48)) : 0;
+      let rawSubW = 0;
+      if (subtext) {
+        ctx.font = `700 ${subSizeEst}px ${fontFamily}`;
+        rawSubW =
+          typeof ctx.measureText === "function"
+            ? Number(ctx.measureText(subtext)?.width) || subtext.length * subSizeEst * 0.58
+            : subtext.length * subSizeEst * 0.58;
+        ctx.font = `900 ${pxSize}px ${fontFamily}`;
+      }
+      const measuredW = Math.min(maxTextW, Math.max(pxSize * 2.2, rawMainW, rawSubW));
+      const padXEst = Math.max(16, Math.round(pxSize * 0.55));
+      const effHalfW = (measuredW + padXEst * 2) * 0.5 * foreshortenX * Math.max(1, popScale);
+      if (clampToViewport) {
+        const marginX = Math.max(24, Math.round(cam.width * 0.04));
+        const minX = marginX + effHalfW;
+        const maxX = cam.width - marginX - effHalfW;
+        drawX = minX <= maxX ? finiteClamp(proj.x, minX, maxX, cam.width * 0.5) : cam.width * 0.5;
+      }
+
+      ctx.translate(drawX, drawY);
+      if (style === "floor_neon") {
+        // Foreshortened onto the 3D ground plane y = 0
+        ctx.transform(foreshortenX * popScale, skewY * popScale, -0.22 * popScale, 0.46 * popScale, 0, 0);
+      } else {
+        if (Math.abs(tiltRad) > 1e-4) ctx.rotate(tiltRad);
+        ctx.transform(foreshortenX * popScale, skewY * popScale, 0, popScale, 0, 0);
+      }
+
+      if (style === "holo_panel") {
+        const subSize = subtext ? Math.max(12, Math.round(pxSize * 0.48)) : 0;
+        const padX = Math.max(16, Math.round(pxSize * 0.55));
+        const padY = Math.max(10, Math.round(pxSize * 0.36));
+        const boxW = measuredW + padX * 2;
+        const boxH = pxSize * 1.28 + (subtext ? subSize * 1.38 : 0) + padY * 2;
+        const x0 = -boxW * 0.5;
+        const y0 = -boxH * 0.5;
+
+        // Crisp translucent holographic glass card (0 blur!)
+        drawWorldRoundedRect(ctx, x0, y0, boxW, boxH, Math.max(8, Math.round(pxSize * 0.28)));
+        ctx.fillStyle = bgColor;
+        ctx.fill();
+        ctx.strokeStyle = accentColor;
+        ctx.lineWidth = Math.max(2, pxSize * 0.06);
+        ctx.stroke();
+
+        // Top luminous telemetry strip
+        const barH = Math.max(3, Math.round(pxSize * 0.1));
+        ctx.fillStyle = accentColor;
+        ctx.fillRect(x0 + 12, y0 + 2, Math.max(16, boxW - 24), barH);
+
+        // Corner L-brackets for tactical 3D HUD depth
+        const brk = Math.max(8, Math.round(pxSize * 0.26));
+        ctx.strokeStyle = "#f8fafc";
+        ctx.lineWidth = Math.max(1.8, pxSize * 0.045);
+        ctx.beginPath();
+        ctx.moveTo(x0 - 4, y0 + brk);
+        ctx.lineTo(x0 - 4, y0 - 4);
+        ctx.lineTo(x0 + brk, y0 - 4);
+        ctx.moveTo(x0 + boxW - brk, y0 + boxH + 4);
+        ctx.lineTo(x0 + boxW + 4, y0 + boxH + 4);
+        ctx.lineTo(x0 + boxW + 4, y0 + boxH - brk);
+        ctx.stroke();
+
+        const mainY = subtext ? -subSize * 0.55 : 0;
+        if (typeof ctx.strokeText === "function") {
+          ctx.strokeStyle = "#020617";
+          ctx.lineWidth = Math.max(3, pxSize * 0.11);
+          ctx.strokeText(text, 0, mainY, maxTextW);
+        }
+        ctx.fillStyle = fillColor;
+        ctx.fillText(text, 0, mainY, maxTextW);
+
+        if (subtext) {
+          ctx.font = `700 ${subSize}px ${fontFamily}`;
+          ctx.fillStyle = accentColor;
+          ctx.fillText(subtext, 0, mainY + pxSize * 0.68 + subSize * 0.35, maxTextW);
+        }
+      } else if (style === "floating_kpi") {
+        const subSize = subtext ? Math.max(13, Math.round(pxSize * 0.42)) : 0;
+        const padX = Math.max(18, Math.round(pxSize * 0.52));
+        const boxW = measuredW + padX * 2;
+        const boxH = pxSize * 1.25 + (subtext ? subSize * 1.4 : 0) + 18;
+        const x0 = -boxW * 0.5;
+        const y0 = -boxH * 0.5;
+        const off = Math.max(4, Math.round(pxSize * 0.12));
+
+        // Solid hard-extruded 3D drop plate (0 blur!)
+        drawWorldRoundedRect(ctx, x0 + off, y0 + off, boxW, boxH, 16);
+        ctx.fillStyle = accentColor;
+        ctx.fill();
+
+        drawWorldRoundedRect(ctx, x0, y0, boxW, boxH, 16);
+        ctx.fillStyle = bgColor;
+        ctx.fill();
+        ctx.strokeStyle = accentColor;
+        ctx.lineWidth = Math.max(2.5, pxSize * 0.065);
+        ctx.stroke();
+
+        const mainY = subtext ? -subSize * 0.5 : 0;
+        if (typeof ctx.strokeText === "function") {
+          ctx.strokeStyle = "#020617";
+          ctx.lineWidth = Math.max(3, pxSize * 0.12);
+          ctx.strokeText(text, 0, mainY, maxTextW);
+        }
+        ctx.fillStyle = fillColor;
+        ctx.fillText(text, 0, mainY, maxTextW);
+        if (subtext) {
+          ctx.font = `800 ${subSize}px ${fontFamily}`;
+          ctx.fillStyle = accentColor;
+          ctx.fillText(subtext, 0, mainY + pxSize * 0.66 + subSize * 0.32, maxTextW);
+        }
+      } else if (style === "extruded_sign") {
+        // 4-step hard 3D vector extrusion (0 shadowBlur)
+        const steps = 4;
+        const stepPx = Math.max(1.5, pxSize * 0.045);
+        for (let s = steps; s >= 1; s -= 1) {
+          ctx.fillStyle = s === steps ? "#0f172a" : accentColor;
+          ctx.fillText(text, s * stepPx, s * stepPx, maxTextW);
+        }
+        if (typeof ctx.strokeText === "function") {
+          ctx.strokeStyle = "#0f172a";
+          ctx.lineWidth = Math.max(3, pxSize * 0.12);
+          ctx.strokeText(text, 0, 0, maxTextW);
+        }
+        ctx.fillStyle = fillColor;
+        ctx.fillText(text, 0, 0, maxTextW);
+      } else {
+        // `floor_neon`: 2-pass crisp glowing floor signage
+        if (typeof ctx.strokeText === "function") {
+          ctx.globalAlpha = prevA * opacity * 0.35;
+          ctx.strokeStyle = accentColor;
+          ctx.lineWidth = Math.max(8, pxSize * 0.24);
+          ctx.strokeText(text, 0, 0, maxTextW);
+
+          ctx.globalAlpha = prevA * opacity * 0.88;
+          ctx.strokeStyle = accentColor;
+          ctx.lineWidth = Math.max(3.5, pxSize * 0.1);
+          ctx.strokeText(text, 0, 0, maxTextW);
+        }
+        ctx.globalAlpha = prevA * opacity;
+        ctx.fillStyle = fillColor;
+        ctx.fillText(text, 0, 0, maxTextW);
+      }
+
+      ctx.restore();
+    }
+
+    reports.push({
+      id: item.id,
+      style,
+      text,
+      screenX: Number(drawX.toFixed(2)),
+      screenY: Number(drawY.toFixed(2)),
+      depth: Number(depth.toFixed(2)),
+      pxSize,
+      popScale: Number(popScale.toFixed(3)),
+    });
+  }
+
+  return {
+    renderedCount: reports.length,
+    items: reports,
+  };
+}
+
+/**
+ * Render true 3D world-space particles, relativistic accretion rings & volumetric light shafts
+ * projected through the shared 6-DOF `camera3D`, supporting `phase: "behind" | "front" | "all"`
+ * depth splitting relative to `splitDepth` (so foreground 3D elements drift IN FRONT of actors!).
+ * Strictly bounded (`<= 64` primitives), zero `Math.random`, zero `shadowBlur`, 100% Seek Parity.
+ */
+export function renderWorldVfx3D(ctx, specInput, cam, opts = {}) {
+  if (!cam || !specInput) {
+    return { rendered: false, preset: null, count: 0, phase: "all" };
+  }
+  const cfg = typeof specInput === "string" ? { preset: specInput } : safePlainObject(specInput);
+  const rawPreset = safeString(cfg.preset ?? cfg.id ?? cfg.type, "").toLowerCase();
+  if (!SUPPORTED_WORLD_VFX_3D.includes(rawPreset)) {
+    return { rendered: false, preset: null, count: 0, phase: "all" };
+  }
+  const phase = safeString(opts.phase ?? cfg.phase, "all").toLowerCase();
+  const splitDepth = finiteClamp(opts.splitDepth ?? cfg.split_depth ?? 520, 40, 4000, 520);
+  const timeSec = finiteClamp(opts.timeMs ?? cfg.timeMs ?? 0, 0, 3_600_000, 0) / 1000;
+  const seed = Math.round(finiteClamp(opts.seed ?? cfg.seed ?? 73, -1e9, 1e9, 73));
+  const opacity = finiteClamp(cfg.opacity ?? opts.opacity ?? 0.92, 0, 1, 0.92);
+  const accent = sanitizeCssColor(cfg.accent_color ?? cfg.color ?? opts.accentColor, "#f59e0b");
+  const primary = sanitizeCssColor(cfg.primary_color ?? opts.primaryColor, "#38bdf8");
+
+  const passesPhase = (z) => {
+    if (z < cam.zNear) return false;
+    if (phase === "behind") return z >= splitDepth;
+    if (phase === "front") return z < splitDepth;
+    return true;
+  };
+
+  let drawn = 0;
+  if (!ctx || typeof ctx.beginPath !== "function") {
+    return { rendered: true, preset: rawPreset, count: 0, phase };
+  }
+
+  ctx.save();
+  const prevA = Number.isFinite(Number(ctx.globalAlpha)) ? Number(ctx.globalAlpha) : 1;
+
+  if (rawPreset === "starfield_3d") {
+    const count = Math.round(finiteClamp(cfg.count ?? 48, 8, 64, 48));
+    const spreadX = finiteClamp(cfg.spread_x ?? 620, 120, 2400, 620);
+    const spreadY = finiteClamp(cfg.spread_y ?? 520, 120, 2400, 520);
+    const zMin = finiteClamp(cfg.z_min ?? -680, -2400, 200, -680);
+    const zMax = finiteClamp(cfg.z_max ?? 240, -400, 800, 240);
+    const zSpan = Math.max(80, zMax - zMin);
+    const speed = finiteClamp(cfg.speed ?? 38, 0, 400, 38);
+
+    for (let i = 0; i < count; i += 1) {
+      const sx = (hash3DUnit(seed * 31 + i * 17 + 1) - 0.5) * 2 * spreadX;
+      const sy = 40 + hash3DUnit(seed * 31 + i * 17 + 2) * spreadY;
+      const zBase = hash3DUnit(seed * 31 + i * 17 + 3) * zSpan;
+      const sz = zMin + ((zBase + timeSec * speed) % zSpan);
+      const cp = worldToCamera3D({ x: sx, y: sy, z: sz }, cam);
+      if (!passesPhase(cp.z)) continue;
+      const p = projectCameraPoint3D(cp, cam);
+      const twinkle = 0.6 + 0.4 * Math.sin(timeSec * (2.4 + (i % 5) * 0.7) + i * 2.1);
+      const rad = finiteClamp((1.8 + (i % 3) * 1.1) * p.scale, 1.1, 7.5, 2.2);
+      ctx.globalAlpha = prevA * opacity * twinkle * finiteClamp(620 / Math.max(120, cp.z), 0.25, 1, 0.75);
+      ctx.fillStyle = i % 5 === 0 ? accent : i % 3 === 0 ? primary : "#f8fafc";
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, rad, 0, Math.PI * 2);
+      ctx.fill();
+      if (rad >= 3.2) {
+        ctx.strokeStyle = ctx.fillStyle;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(p.x - rad * 2.1, p.y);
+        ctx.lineTo(p.x + rad * 2.1, p.y);
+        ctx.moveTo(p.x, p.y - rad * 2.1);
+        ctx.lineTo(p.x, p.y + rad * 2.1);
+        ctx.stroke();
+      }
+      drawn += 1;
+    }
+  } else if (rawPreset === "accretion_ring_3d") {
+    // Relativistic 3D black hole + tilted multi-band glowing accretion disk (0 shadowBlur!)
+    const cx = finiteClamp(cfg.cx ?? 0, -2000, 2000, 0);
+    const cy = finiteClamp(cfg.cy ?? 182, -1000, 2000, 182);
+    const cz = finiteClamp(cfg.cz ?? -252, -2000, 2000, -252);
+    const coreR = finiteClamp(cfg.radius ?? 46, 16, 200, 46);
+    const tiltRad = (finiteClamp(cfg.tilt_deg ?? 18, -75, 75, 18) * Math.PI) / 180;
+    const rollRad = (finiteClamp(cfg.roll_deg ?? -12, -75, 75, -12) * Math.PI) / 180;
+    const centerCam = worldToCamera3D({ x: cx, y: cy, z: cz }, cam);
+    if (passesPhase(centerCam.z)) {
+      const cProj = projectCameraPoint3D(centerCam, cam);
+      const rCorePx = finiteClamp(coreR * cProj.scale, 12, cam.width * 0.28, 42);
+      const segments = 32;
+      const spin = timeSec * 1.15;
+      const ct = Math.cos(tiltRad);
+      const st = Math.sin(tiltRad);
+      const cr = Math.cos(rollRad);
+      const sr = Math.sin(rollRad);
+
+      const ringPoint = (rWorld, theta) => {
+        const lx = Math.cos(theta) * rWorld;
+        const lz = Math.sin(theta) * rWorld;
+        const ty = -lz * st;
+        const tz = lz * ct;
+        return {
+          x: cx + lx * cr - ty * sr,
+          y: cy + lx * sr + ty * cr,
+          z: cz + tz,
+        };
+      };
+
+      const drawHalfDisk = (isFrontHalf) => {
+        const bands = [
+          { rMul: 2.65, width: Math.max(4, rCorePx * 0.24), color: "#f97316", alpha: 0.42 },
+          { rMul: 2.05, width: Math.max(4, rCorePx * 0.22), color: accent, alpha: 0.78 },
+          { rMul: 1.52, width: Math.max(3, rCorePx * 0.14), color: "#fef3c7", alpha: 0.94 },
+        ];
+        for (const band of bands) {
+          const rW = coreR * band.rMul;
+          ctx.lineCap = "round";
+          for (let s = 0; s < segments; s += 1) {
+            const a0 = spin + (s / segments) * Math.PI * 2;
+            const a1 = spin + ((s + 1) / segments) * Math.PI * 2;
+            const w0 = ringPoint(rW, a0);
+            const w1 = ringPoint(rW, a1);
+            const cam0 = worldToCamera3D(w0, cam);
+            const cam1 = worldToCamera3D(w1, cam);
+            const midZ = (cam0.z + cam1.z) * 0.5;
+            if (isFrontHalf ? midZ >= centerCam.z : midZ < centerCam.z) continue;
+            const seg = clipSegmentNearPlane(cam0, cam1, cam.zNear);
+            if (!seg) continue;
+            const p0 = projectCameraPoint3D(seg[0], cam);
+            const p1 = projectCameraPoint3D(seg[1], cam);
+            // Relativistic Doppler beaming: brighter on approaching side
+            const doppler = 0.72 + 0.28 * Math.cos(a0 - 0.6);
+            ctx.globalAlpha = prevA * opacity * band.alpha * doppler;
+            ctx.strokeStyle = band.color;
+            ctx.lineWidth = band.width * (0.85 + 0.3 * doppler);
+            ctx.beginPath();
+            ctx.moveTo(p0.x, p0.y);
+            ctx.lineTo(p1.x, p1.y);
+            ctx.stroke();
+            drawn += 1;
+          }
+        }
+      };
+
+      // 1. Far half of accretion disk BEHIND event horizon
+      drawHalfDisk(false);
+
+      // 2. Gravitational lensing halo & pitch-black event horizon core
+      ctx.globalAlpha = prevA * opacity * 0.32;
+      ctx.strokeStyle = primary;
+      ctx.lineWidth = Math.max(4, rCorePx * 0.22);
+      ctx.beginPath();
+      ctx.arc(cProj.x, cProj.y, rCorePx * 1.16, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.globalAlpha = prevA * opacity;
+      ctx.fillStyle = "#020617";
+      ctx.beginPath();
+      ctx.arc(cProj.x, cProj.y, rCorePx, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Crisp inner photon ring
+      ctx.strokeStyle = "#fde68a";
+      ctx.lineWidth = Math.max(2, rCorePx * 0.08);
+      ctx.beginPath();
+      ctx.arc(cProj.x, cProj.y, rCorePx * 1.03, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // 3. Near half of accretion disk passing IN FRONT OF the event horizon
+      drawHalfDisk(true);
+    }
+  } else if (rawPreset === "floating_coins_3d") {
+    const count = Math.round(finiteClamp(cfg.count ?? 22, 4, 48, 22));
+    const coins = [];
+    for (let i = 0; i < count; i += 1) {
+      const h1 = hash3DUnit(seed * 41 + i * 23 + 1);
+      const h2 = hash3DUnit(seed * 41 + i * 23 + 2);
+      const h3 = hash3DUnit(seed * 41 + i * 23 + 3);
+      const x = (h1 - 0.5) * 520 + Math.sin(timeSec * (1.2 + h3) + i) * 22;
+      const y = ((h2 * 360 + timeSec * (44 + h3 * 36)) % 390) + 12;
+      const z = -220 + h3 * 420; // Spans behind stage (-220) to foreground lens (+200)!
+      const cp = worldToCamera3D({ x, y, z }, cam);
+      if (!passesPhase(cp.z)) continue;
+      coins.push({ cp, i, spin: timeSec * (3.2 + h1 * 2.4) + i * 1.1 });
+    }
+    coins.sort((a, b) => b.cp.z - a.cp.z);
+    for (const c of coins) {
+      const p = projectCameraPoint3D(c.cp, cam);
+      const r = finiteClamp(13 * p.scale, 4, 34, 12);
+      const rx = Math.max(2, r * Math.abs(Math.cos(c.spin)));
+      ctx.globalAlpha = prevA * opacity * finiteClamp(680 / Math.max(150, c.cp.z), 0.35, 1, 0.85);
+      // Rim thickness
+      ctx.fillStyle = "#b45309";
+      ctx.beginPath();
+      if (typeof ctx.ellipse === "function") {
+        ctx.ellipse(p.x + 2, p.y, rx, r, 0, 0, Math.PI * 2);
+      } else {
+        ctx.arc(p.x + 2, p.y, r * 0.7, 0, Math.PI * 2);
+      }
+      ctx.fill();
+      // Coin face
+      ctx.fillStyle = accent;
+      ctx.strokeStyle = "#fef08a";
+      ctx.lineWidth = Math.max(1.2, r * 0.14);
+      ctx.beginPath();
+      if (typeof ctx.ellipse === "function") {
+        ctx.ellipse(p.x, p.y, rx, r, 0, 0, Math.PI * 2);
+      } else {
+        ctx.arc(p.x, p.y, r * 0.7, 0, Math.PI * 2);
+      }
+      ctx.fill();
+      ctx.stroke();
+      drawn += 1;
+    }
+  } else if (rawPreset === "volumetric_beams_3d") {
+    const count = Math.round(finiteClamp(cfg.count ?? 4, 1, 8, 4));
+    for (let i = 0; i < count; i += 1) {
+      const frac = count === 1 ? 0.5 : i / (count - 1);
+      const baseX = -220 + frac * 440 + Math.sin(timeSec * 0.65 + i * 1.4) * 28;
+      const baseZ = -210 + (i % 2) * 180;
+      const topW = 48;
+      const botW = 128;
+      const slantX = 68;
+      const worldQuad = [
+        { x: baseX - topW * 0.5, y: 420, z: baseZ },
+        { x: baseX + topW * 0.5, y: 420, z: baseZ },
+        { x: baseX + slantX + botW * 0.5, y: 0, z: baseZ + 30 },
+        { x: baseX + slantX - botW * 0.5, y: 0, z: baseZ + 30 },
+      ];
+      const camVerts = worldQuad.map((pt) => worldToCamera3D(pt, cam));
+      const avgZ = camVerts.reduce((s, v) => s + v.z, 0) / 4;
+      if (!passesPhase(avgZ)) continue;
+      const clipped = clipPolygonNearPlane(camVerts, cam.zNear);
+      if (clipped.length < 3) continue;
+      const projPts = clipped.map((v) => projectCameraPoint3D(v, cam));
+      const minY = Math.min(...projPts.map((pt) => pt.y));
+      const maxY = Math.max(...projPts.map((pt) => pt.y));
+      const grad =
+        typeof ctx.createLinearGradient === "function"
+          ? ctx.createLinearGradient(0, minY, 0, Math.max(minY + 10, maxY))
+          : null;
+      const beamAlpha = 0.09 + 0.04 * Math.sin(timeSec * 1.3 + i);
+      if (grad) {
+        grad.addColorStop(0, primary);
+        grad.addColorStop(1, "rgba(0,0,0,0)");
+        ctx.fillStyle = grad;
+      } else {
+        ctx.fillStyle = primary;
+      }
+      ctx.globalAlpha = prevA * opacity * beamAlpha;
+      ctx.beginPath();
+      ctx.moveTo(projPts[0].x, projPts[0].y);
+      for (let k = 1; k < projPts.length; k += 1) ctx.lineTo(projPts[k].x, projPts[k].y);
+      ctx.closePath();
+      ctx.fill();
+      drawn += 1;
+    }
+  } else if (rawPreset === "data_nodes_3d") {
+    const count = Math.round(finiteClamp(cfg.count ?? 18, 4, 36, 18));
+    const nodes = [];
+    for (let i = 0; i < count; i += 1) {
+      const ang = (i / count) * Math.PI * 2 + timeSec * 0.35;
+      const rad = 140 + hash3DUnit(seed * 53 + i * 11) * 180;
+      const x = Math.cos(ang) * rad;
+      const y = 60 + hash3DUnit(seed * 53 + i * 11 + 1) * 260 + Math.sin(timeSec * 1.5 + i) * 16;
+      const z = Math.sin(ang) * rad - 40;
+      const cp = worldToCamera3D({ x, y, z }, cam);
+      if (!passesPhase(cp.z)) continue;
+      nodes.push({ cp, p: projectCameraPoint3D(cp, cam), i });
+    }
+    // Filaments between nearby nodes
+    ctx.strokeStyle = primary;
+    ctx.lineWidth = 1.4;
+    for (let a = 0; a < nodes.length; a += 1) {
+      for (let b = a + 1; b < Math.min(nodes.length, a + 4); b += 1) {
+        const seg = clipSegmentNearPlane(nodes[a].cp, nodes[b].cp, cam.zNear);
+        if (!seg) continue;
+        const p0 = projectCameraPoint3D(seg[0], cam);
+        const p1 = projectCameraPoint3D(seg[1], cam);
+        ctx.globalAlpha = prevA * opacity * 0.28;
+        ctx.beginPath();
+        ctx.moveTo(p0.x, p0.y);
+        ctx.lineTo(p1.x, p1.y);
+        ctx.stroke();
+      }
+    }
+    for (const n of nodes) {
+      const r = finiteClamp(5.5 * n.p.scale, 2.2, 12, 4.5);
+      ctx.globalAlpha = prevA * opacity * 0.9;
+      ctx.fillStyle = n.i % 3 === 0 ? accent : primary;
+      ctx.beginPath();
+      ctx.arc(n.p.x, n.p.y, r, 0, Math.PI * 2);
+      ctx.fill();
+      drawn += 1;
+    }
+  } else if (rawPreset === "orbital_rings_3d") {
+    const cx = finiteClamp(cfg.cx ?? 0, -2000, 2000, 0);
+    const cy = finiteClamp(cfg.cy ?? 140, -1000, 2000, 140);
+    const cz = finiteClamp(cfg.cz ?? 0, -2000, 2000, 0);
+    const radius = finiteClamp(cfg.radius ?? 165, 40, 600, 165);
+    const rings = [
+      { r: radius, tilt: 0.34, speed: 0.55, color: primary },
+      { r: radius * 0.78, tilt: -0.46, speed: -0.82, color: accent },
+    ];
+    const segs = 28;
+    for (const rg of rings) {
+      const ct = Math.cos(rg.tilt);
+      const st = Math.sin(rg.tilt);
+      ctx.strokeStyle = rg.color;
+      ctx.lineWidth = 2.4;
+      for (let s = 0; s < segs; s += 1) {
+        if (s % 4 === 3) continue; // Segmented tech arc dashes
+        const a0 = timeSec * rg.speed + (s / segs) * Math.PI * 2;
+        const a1 = timeSec * rg.speed + ((s + 1) / segs) * Math.PI * 2;
+        const pt = (a) => {
+          const lx = Math.cos(a) * rg.r;
+          const lz = Math.sin(a) * rg.r;
+          return { x: cx + lx, y: cy - lz * st, z: cz + lz * ct };
+        };
+        const c0 = worldToCamera3D(pt(a0), cam);
+        const c1 = worldToCamera3D(pt(a1), cam);
+        if (!passesPhase((c0.z + c1.z) * 0.5)) continue;
+        const seg = clipSegmentNearPlane(c0, c1, cam.zNear);
+        if (!seg) continue;
+        const p0 = projectCameraPoint3D(seg[0], cam);
+        const p1 = projectCameraPoint3D(seg[1], cam);
+        ctx.globalAlpha = prevA * opacity * 0.72;
+        ctx.beginPath();
+        ctx.moveTo(p0.x, p0.y);
+        ctx.lineTo(p1.x, p1.y);
+        ctx.stroke();
+        drawn += 1;
+      }
+    }
+  } else {
+    // `sparks_3d`
+    const count = Math.round(finiteClamp(cfg.count ?? 32, 6, 64, 32));
+    for (let i = 0; i < count; i += 1) {
+      const h1 = hash3DUnit(seed * 67 + i * 19 + 1);
+      const h2 = hash3DUnit(seed * 67 + i * 19 + 2);
+      const h3 = hash3DUnit(seed * 67 + i * 19 + 3);
+      const speedY = 65 + h3 * 90;
+      const y = (h2 * 380 + timeSec * speedY) % 400;
+      const x = (h1 - 0.5) * 520 + Math.sin(timeSec * 2.2 + i) * 28;
+      const z = -220 + h3 * 430;
+      const cHead = worldToCamera3D({ x, y, z }, cam);
+      const cTail = worldToCamera3D({ x: x - 4, y: Math.max(0, y - 16), z }, cam);
+      if (!passesPhase(cHead.z)) continue;
+      const seg = clipSegmentNearPlane(cTail, cHead, cam.zNear);
+      if (!seg) continue;
+      const p0 = projectCameraPoint3D(seg[0], cam);
+      const p1 = projectCameraPoint3D(seg[1], cam);
+      ctx.globalAlpha = prevA * opacity * (0.45 + 0.5 * (1 - y / 400));
+      ctx.strokeStyle = i % 3 === 0 ? "#fef08a" : accent;
+      ctx.lineWidth = finiteClamp(2.6 * p1.scale, 1.2, 6, 2.2);
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(p0.x, p0.y);
+      ctx.lineTo(p1.x, p1.y);
+      ctx.stroke();
+      drawn += 1;
+    }
+  }
+
+  ctx.restore();
+  return {
+    rendered: true,
+    preset: rawPreset,
+    count: drawn,
+    phase,
   };
 }

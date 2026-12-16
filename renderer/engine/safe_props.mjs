@@ -308,3 +308,58 @@ export function appendBidiTextSafe(doc, parent, rawText, maxLen = LIMITS.MAX_TEX
     }
   }
 }
+
+const ALLOWED_FONT_FAMILIES = new Set([
+  "vazirmatn",
+  "lalezar",
+  "jetbrains mono",
+  "ibm plex mono",
+  "ibm plex sans arabic",
+  "handjet",
+  "montserrat",
+  "inter",
+  "playfair display",
+  "noto sans arabic",
+  "noto naskh arabic",
+  "shabnam",
+  "sahel",
+  "estedad",
+  "samim",
+  "gulzar",
+  "amiri",
+  "marhey",
+  "baloo bhaijaan 2",
+  "rubik",
+  "mikhak",
+  "changa",
+  "tahoma",
+  "system-ui",
+  "sans-serif",
+  "serif",
+  "monospace",
+  "ui-monospace",
+]);
+
+const UNSAFE_FONT_RE = /[;{}<>\\]|url\s*\(|expression\s*\(|@import|javascript:|[\r\n\0]/i;
+
+/**
+ * Sanitize a CSS font-family stack against the strict PersianCraft allowlist
+ * so malformed inputs never collapse Canvas2D `ctx.font` to `10px sans-serif`.
+ */
+export function sanitizeFontFamily(rawFont, fallback = "Lalezar, Vazirmatn, sans-serif") {
+  if (typeof rawFont !== "string") return fallback;
+  const trimmed = rawFont.trim();
+  if (!trimmed || trimmed.length > 160 || UNSAFE_FONT_RE.test(trimmed)) return fallback;
+  const parts = trimmed
+    .split(",")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length === 0 || parts.length > 8) return fallback;
+  const out = [];
+  for (const token of parts) {
+    const clean = token.replace(/^['"]|['"]$/g, "").trim();
+    if (!clean || !ALLOWED_FONT_FAMILIES.has(clean.toLowerCase())) return fallback;
+    out.push(clean.includes(" ") ? `"${clean}"` : clean);
+  }
+  return out.join(", ");
+}

@@ -689,14 +689,33 @@ export function renderTextFx(ctx, fxCfg, text, rect, opts = {}) {
   const strokeColor = sanitizeCssColor(cfg.stroke_color ?? cfg.strokeColor, "#0f172a");
   const isDarkBg = Boolean(cfg.isDarkBg ?? o.isDarkBg ?? true);
 
+  // Lalezar lacks ZWNJ (\u200C); automatically fall back to Vazirmatn when ZWNJ is present
+  const hasZwnj = cleanText.includes("\u200C");
   const defaultFontStack =
     spec.id === "persian_terminal_typewriter" || spec.id === "tabular_rolling_counter"
       ? '"JetBrains Mono", Vazirmatn, monospace'
-      : "Lalezar, Vazirmatn, sans-serif";
+      : hasZwnj
+        ? "Vazirmatn, sans-serif"
+        : "Lalezar, Vazirmatn, sans-serif";
   const fontFamily = sanitizeFontFamily(cfg.font_family ?? cfg.fontFamily ?? o.fontFamily, defaultFontStack);
 
   const rawDir = safeString(cfg.direction ?? o.direction, "").toLowerCase();
   const isRtl = rawDir === "rtl" ? true : rawDir === "ltr" ? false : RTL_CHAR_RE.test(cleanText);
+
+  // Optional placement rotation (e.g., `-90deg` for `vertical_side_rail_rtl` preserving Persian cursive ligatures!)
+  const rotationDeg = finiteClamp(cfg.rotation_deg ?? cfg.rotationDeg ?? o.rotationDeg ?? 0, -180, 180, 0);
+  const absRot = Math.abs(rotationDeg);
+  const rotatedRail = absRot > 45 && absRot < 135;
+  const origCx = r.x + r.width * 0.5;
+  const origCy = r.y + r.height * 0.5;
+  if (rotatedRail) {
+    const effW = r.height;
+    const effH = r.width;
+    r.x = origCx - effW * 0.5;
+    r.y = origCy - effH * 0.5;
+    r.width = effW;
+    r.height = effH;
+  }
 
   const padX = Math.max(12, Math.min(36, r.width * 0.04));
   const maxW = Math.max(32, r.width - padX * 2);
@@ -720,11 +739,17 @@ export function renderTextFx(ctx, fxCfg, text, rect, opts = {}) {
     fontFamily,
     fontSize,
     direction: isRtl ? "rtl" : "ltr",
+    rotationDeg,
     usesBlur: false,
   };
 
   ctx.save();
   try {
+    if (Math.abs(rotationDeg) > 0.01) {
+      ctx.translate(origCx, origCy);
+      ctx.rotate((rotationDeg * Math.PI) / 180);
+      ctx.translate(-origCx, -origCy);
+    }
     ctx.globalAlpha = baseAlpha;
     setDirectionSafe(ctx, isRtl);
     ctx.font = `${fontWeight} ${fontSize}px ${fontFamily}`;
