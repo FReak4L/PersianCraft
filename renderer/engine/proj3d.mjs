@@ -1,12 +1,14 @@
 /**
  * Pure-Math 2.5D & Full 6-DOF 3D Projection, Sutherland-Hodgman Near-Plane Clipping,
- * Cel-Shading & 4 Low-Poly 3D Stages (`proj3d.mjs` v2, Pure ESM, 0 deps).
+ * Cel-Shading, Beer-Lambert Aerial Perspective & 8 Low-Poly Architectural 3D Stages
+ * (`proj3d.mjs` v3, Pure ESM, 0 deps).
  *
  * Provides authentic 2.5D parallax + true 6-DOF 3D space on CPU Chromium (`--disable-gpu`)
  * without WebGL/Three.js overhead. Strictly bounded by `LIMITS.MAX_3D_VERTS` (512) and
  * `LIMITS.MAX_3D_FACES` (256), with 0 `Math.random` and 0 `shadowBlur`.
  */
 
+import { computeBeerLambertHaze, mixOklabHex } from "./lighting_rig.mjs";
 import { LIMITS, finiteClamp, safePlainObject, safeString, sanitizeCssColor } from "./safe_props.mjs";
 
 export const DEPTH_PLANES = Object.freeze({
@@ -25,6 +27,10 @@ export const SUPPORTED_STAGES_3D = Object.freeze([
   "room_3d",
   "city_block_3d",
   "chart_arena_3d",
+  "cyber_lab_3d",
+  "courtroom_3d",
+  "bio_dome_3d",
+  "space_bridge_3d",
 ]);
 
 /* ---------- 3D Vector Math Utilities ---------- */
@@ -447,7 +453,7 @@ export function shadeHexCel(baseHex, factor = 1.0) {
   return `#${hex2(rgba.r * f)}${hex2(rgba.g * f)}${hex2(rgba.b * f)}`;
 }
 
-/* ---------- 4 Bounded Low-Poly 3D Stages (`podcast_couch_3d`, `room_3d`, `city_block_3d`, `chart_arena_3d`) ---------- */
+/* ---------- 8 Bounded Architectural Low-Poly 3D Stages ---------- */
 
 /**
  * Painter ordering for disjoint axis-aligned 3D boxes (`{ min, max }` world AABBs) seen from `eye`.
@@ -531,6 +537,183 @@ export function sortBoxesFarToNear3D(boxes, eye, forward = null) {
 }
 
 const STAGE_TILE_SIZE = 120;
+const DEFAULT_STAGE_LIGHT_DIR = Object.freeze({ x: -0.45, y: 0.78, z: 0.42 });
+
+/**
+ * Compute tight axis-aligned world bounding box `{ min, max }` over a list of 3D points.
+ * @param {Array<{ x: number, y: number, z: number }>} pts
+ */
+function computePointsAABB(pts) {
+  const min = { x: Infinity, y: Infinity, z: Infinity };
+  const max = { x: -Infinity, y: -Infinity, z: -Infinity };
+  for (let i = 0; i < pts.length; i += 1) {
+    const p = pts[i];
+    if (p.x < min.x) min.x = p.x;
+    if (p.y < min.y) min.y = p.y;
+    if (p.z < min.z) min.z = p.z;
+    if (p.x > max.x) max.x = p.x;
+    if (p.y > max.y) max.y = p.y;
+    if (p.z > max.z) max.z = p.z;
+  }
+  return { min, max };
+}
+
+/**
+ * Build a convex low-poly 3D prism mesh (triangular/rectangular/hexagonal/octagonal columns,
+ * tapered pedestals, or slanted console ramps) with verified CCW outward winding.
+ *
+ * @param {{
+ *   cx?: number, cy?: number, cz?: number,
+ *   rx?: number, rz?: number, height?: number,
+ *   sides?: number, yawDeg?: number,
+ *   topScale?: number, slopeX?: number, slopeZ?: number,
+ *   color?: string, topColor?: string | null, bottomColor?: string | null,
+ * }} [opts]
+ */
+export function makePrismMesh(opts = {}) {
+  const cfg = safePlainObject(opts);
+  const cx = finiteClamp(cfg.cx ?? 0, -20000, 20000, 0);
+  const cy = finiteClamp(cfg.cy ?? 60, -20000, 20000, 60);
+  const cz = finiteClamp(cfg.cz ?? 0, -20000, 20000, 0);
+  const rx = finiteClamp(cfg.rx ?? 40, 2, 4000, 40);
+  const rz = finiteClamp(cfg.rz ?? rx, 2, 4000, rx);
+  const height = finiteClamp(cfg.height ?? 120, 2, 4000, 120);
+  const sides = Math.round(finiteClamp(cfg.sides ?? 8, 3, 12, 8));
+  const yawRad = (finiteClamp(cfg.yawDeg ?? 0, -360, 360, 0) * Math.PI) / 180;
+  const topScale = finiteClamp(cfg.topScale ?? 1.0, 0.25, 1.5, 1.0);
+  const rawSlopeX = finiteClamp(cfg.slopeX ?? 0, -1.5, 1.5, 0);
+  const rawSlopeZ = finiteClamp(cfg.slopeZ ?? 0, -1.5, 1.5, 0);
+  // Keep sloped top plane strictly planar and strictly above the bottom cap
+  const maxTilt = Math.abs(rawSlopeX) * rx + Math.abs(rawSlopeZ) * rz;
+  const tiltGuard = maxTilt > height * 0.45 ? (height * 0.45) / maxTilt : 1;
+  const slopeX = rawSlopeX * tiltGuard;
+  const slopeZ = rawSlopeZ * tiltGuard;
+
+  const sideColor = sanitizeCssColor(cfg.color, "#334155");
+  const topColor = sanitizeCssColor(cfg.topColor, sideColor);
+  const bottomColor = sanitizeCssColor(cfg.bottomColor, sideColor);
+
+  const yBot = cy - height * 0.5;
+  const yTop = cy + height * 0.5;
+  const bot = [];
+  const top = [];
+  const hasTaper = Math.abs(topScale - 1) > 1e-4;
+  const hasSlope = Math.abs(slopeX) > 1e-4 || Math.abs(slopeZ) > 1e-4;
+
+  for (let i = 0; i < sides; i += 1) {
+    const theta = yawRad + (i / sides) * Math.PI * 2;
+    const dx = rx * Math.cos(theta);
+    const dz = -rz * Math.sin(theta);
+    bot.push({ x: cx + dx, y: yBot, z: cz + dz });
+    const tdx = dx * topScale;
+    const tdz = dz * topScale;
+    top.push({
+      x: cx + tdx,
+      y: yTop + slopeX * tdx + slopeZ * tdz,
+      z: cz + tdz,
+    });
+  }
+
+  const polys = [];
+  // Side faces (CCW outward)
+  for (let i = 0; i < sides; i += 1) {
+    const next = (i + 1) % sides;
+    if (hasTaper && hasSlope) {
+      // Split warped frustum+slope side into two strictly planar CCW triangles
+      polys.push({ pts: [bot[i], bot[next], top[next]], color: sideColor });
+      polys.push({ pts: [bot[i], top[next], top[i]], color: sideColor });
+    } else {
+      polys.push({ pts: [bot[i], bot[next], top[next], top[i]], color: sideColor });
+    }
+  }
+  // Top cap (+Y outward CCW) and bottom cap (-Y outward CCW)
+  polys.push({ pts: [...top], color: topColor });
+  polys.push({ pts: [...bot].reverse(), color: bottomColor });
+
+  const aabb = computePointsAABB([...bot, ...top]);
+  return {
+    min: aabb.min,
+    max: aabb.max,
+    polys,
+    vertexCount: sides * 2,
+  };
+}
+
+/**
+ * Build a 3D architectural billboard quad (angled holographic display, window frame, or
+ * floating data board) with crisp rim framing and optional double-sided outward winding.
+ *
+ * @param {{
+ *   cx?: number, cy?: number, cz?: number,
+ *   width?: number, height?: number,
+ *   yawDeg?: number, pitchDeg?: number,
+ *   color?: string, backColor?: string, rimColor?: string,
+ *   doubleSided?: boolean, emissive?: boolean,
+ * }} [opts]
+ */
+export function makeBillboardQuad3D(opts = {}) {
+  const cfg = safePlainObject(opts);
+  const cx = finiteClamp(cfg.cx ?? 0, -20000, 20000, 0);
+  const cy = finiteClamp(cfg.cy ?? 160, -20000, 20000, 160);
+  const cz = finiteClamp(cfg.cz ?? -180, -20000, 20000, -180);
+  const hw = finiteClamp(cfg.width ?? 140, 4, 4000, 140) * 0.5;
+  const hh = finiteClamp(cfg.height ?? 90, 4, 4000, 90) * 0.5;
+  const yawRad = (finiteClamp(cfg.yawDeg ?? 0, -360, 360, 0) * Math.PI) / 180;
+  const pitchRad = (finiteClamp(cfg.pitchDeg ?? 0, -85, 85, 0) * Math.PI) / 180;
+  const frontColor = sanitizeCssColor(cfg.color, "#0c4a6e");
+  const backColor = sanitizeCssColor(cfg.backColor, "#0f172a");
+  const rimColor = sanitizeCssColor(cfg.rimColor, "#38bdf8");
+  const doubleSided = cfg.doubleSided !== false;
+  const emissive = cfg.emissive !== false;
+
+  const cp = Math.cos(pitchRad);
+  const sp = Math.sin(pitchRad);
+  const cyaw = Math.cos(yawRad);
+  const syaw = Math.sin(yawRad);
+
+  const localPts = [
+    { x: -hw, y: -hh, z: 0 }, // 0 bottom-left
+    { x: hw, y: -hh, z: 0 }, // 1 bottom-right
+    { x: hw, y: hh, z: 0 }, // 2 top-right
+    { x: -hw, y: hh, z: 0 }, // 3 top-left
+  ];
+  const worldPts = localPts.map((p) => {
+    const py = p.y * cp - p.z * sp;
+    const pz = p.y * sp + p.z * cp;
+    return {
+      x: cx + p.x * cyaw + pz * syaw,
+      y: cy + py,
+      z: cz - p.x * syaw + pz * cyaw,
+    };
+  });
+
+  const polys = [
+    {
+      pts: [worldPts[0], worldPts[1], worldPts[2], worldPts[3]],
+      color: frontColor,
+      rimColor,
+      isBillboard: true,
+      emissive,
+    },
+  ];
+  if (doubleSided) {
+    polys.push({
+      pts: [worldPts[3], worldPts[2], worldPts[1], worldPts[0]],
+      color: backColor,
+      rimColor,
+      isBillboard: true,
+      emissive: false,
+    });
+  }
+
+  const aabb = computePointsAABB(worldPts);
+  return {
+    min: aabb.min,
+    max: aabb.max,
+    polys,
+    vertexCount: 4,
+  };
+}
 
 /**
  * Axis-aligned low-poly box whose faces are subdivided into `<= tileSize` tiles (keeps every
@@ -633,20 +816,159 @@ function stageBoxSpecs(stageId, accentColor, primaryColor) {
   ];
 }
 
+function buildArchitecturalStageObjects(stageId, accentColor, primaryColor, tileSize) {
+  if (stageId === "cyber_lab_3d") {
+    return [
+      // Twin angled server monolith racks (left/right, disjoint X from center)
+      makePrismMesh({
+        cx: -210, cy: 125, cz: -170, rx: 50, rz: 40, height: 250, sides: 4, yawDeg: 22,
+        color: "#0f172a", topColor: primaryColor,
+      }),
+      makePrismMesh({
+        cx: 210, cy: 125, cz: -170, rx: 50, rz: 40, height: 250, sides: 4, yawDeg: -22,
+        color: "#0f172a", topColor: primaryColor,
+      }),
+      // Central octagonal holo-pedestal (y: [0, 64])
+      makePrismMesh({
+        cx: 0, cy: 32, cz: -185, rx: 74, rz: 64, height: 64, sides: 8, topScale: 0.86,
+        color: "#1e293b", topColor: primaryColor,
+      }),
+      // Glowing floating viewport billboard strictly above pedestal (y: [109, 221])
+      makeBillboardQuad3D({
+        cx: 0, cy: 165, cz: -185, width: 170, height: 112, yawDeg: 0,
+        color: "#0c4a6e", backColor: "#0f172a", rimColor: primaryColor, doubleSided: true, emissive: true,
+      }),
+      // Tall octagonal energy pillar strictly behind racks & pedestal (z: [-329, -261])
+      makePrismMesh({
+        cx: 0, cy: 160, cz: -295, rx: 34, rz: 34, height: 320, sides: 8,
+        color: accentColor, topColor: "#fef08a",
+      }),
+      // Twin front data plinths cleanly in front of racks (z: [-87, -43])
+      makeBoxMesh(-210, 24, -65, 72, 48, 44, "#1e293b", tileSize),
+      makeBoxMesh(210, 24, -65, 72, 48, 44, "#1e293b", tileSize),
+    ];
+  }
+  if (stageId === "courtroom_3d") {
+    return [
+      // Elevated judge dais (y: [0, 48]) & bench desk sitting on top (y: [48, 124])
+      makeBoxMesh(0, 24, -225, 290, 48, 96, "#451a03", tileSize),
+      makeBoxMesh(0, 86, -225, 250, 76, 68, "#78350f", tileSize),
+      // Twin fluted octagonal classical columns strictly flanking the dais (|x| in [173, 237])
+      makePrismMesh({
+        cx: -205, cy: 130, cz: -225, rx: 32, rz: 32, height: 260, sides: 8,
+        color: "#e2e8f0", topColor: "#cbd5e1",
+      }),
+      makePrismMesh({
+        cx: 205, cy: 130, cz: -225, rx: 32, rz: 32, height: 260, sides: 8,
+        color: "#e2e8f0", topColor: "#cbd5e1",
+      }),
+      // Architectural arch lintel resting atop columns (y: [260, 304]) + pediment crown (y: [304, 328])
+      makeBoxMesh(0, 282, -225, 496, 44, 72, "#cbd5e1", tileSize),
+      makeBoxMesh(0, 316, -225, 360, 24, 60, accentColor, tileSize),
+      // Central witness podium strictly in front of the judge dais (z: [-147, -83])
+      makePrismMesh({
+        cx: 0, cy: 48, cz: -115, rx: 46, rz: 38, height: 96, sides: 4, yawDeg: 45, slopeZ: -0.18,
+        color: "#92400e", topColor: primaryColor,
+      }),
+    ];
+  }
+  if (stageId === "bio_dome_3d") {
+    return [
+      // Terraced stepped octagonal floor plinths (y: [0, 18] and y: [18, 36])
+      makePrismMesh({
+        cx: 0, cy: 9, cz: -185, rx: 250, rz: 105, height: 18, sides: 8,
+        color: "#0f766e", topColor: "#14b8a6",
+      }),
+      makePrismMesh({
+        cx: 0, cy: 27, cz: -185, rx: 170, rz: 80, height: 18, sides: 8,
+        color: "#115e59", topColor: "#2dd4bf",
+      }),
+      // Central sloped hexagonal lab console resting on upper plinth (y: [36, 121])
+      makePrismMesh({
+        cx: 0, cy: 75, cz: -185, rx: 64, rz: 48, height: 78, sides: 6, slopeZ: -0.15,
+        color: "#1e293b", topColor: primaryColor,
+      }),
+      // Twin tapered hexagonal greenhouse arch pillars on lower plinth (|x| in [182, 234], y: [18, 278])
+      makePrismMesh({
+        cx: -208, cy: 148, cz: -185, rx: 26, rz: 26, height: 260, sides: 6, topScale: 0.7,
+        color: "#0d9488", topColor: accentColor,
+      }),
+      makePrismMesh({
+        cx: 208, cy: 148, cz: -185, rx: 26, rz: 26, height: 260, sides: 6, topScale: 0.7,
+        color: "#0d9488", topColor: accentColor,
+      }),
+      // Greenhouse crown arch beam resting atop pillars (y: [278, 304])
+      makeBoxMesh(0, 291, -185, 444, 26, 44, "#14b8a6", tileSize),
+      // Twin angled floating bio-display screens cleanly between pillars & console (y: [139, 217])
+      makeBillboardQuad3D({
+        cx: -124, cy: 178, cz: -170, width: 96, height: 78, yawDeg: 24,
+        color: "#064e3b", backColor: "#0f172a", rimColor: primaryColor, doubleSided: true, emissive: true,
+      }),
+      makeBillboardQuad3D({
+        cx: 124, cy: 178, cz: -170, width: 96, height: 78, yawDeg: -24,
+        color: "#064e3b", backColor: "#0f172a", rimColor: accentColor, doubleSided: true, emissive: true,
+      }),
+    ];
+  }
+  if (stageId === "space_bridge_3d") {
+    return [
+      // Panoramic orbital viewport billboard (y: [96, 260], z: -265)
+      makeBillboardQuad3D({
+        cx: 0, cy: 178, cz: -265, width: 390, height: 164, yawDeg: 0,
+        color: "#020617", backColor: "#0f172a", rimColor: primaryColor, doubleSided: true, emissive: true,
+      }),
+      // Viewport lower bulkhead wall (y: [0, 96])
+      makeBoxMesh(0, 48, -265, 420, 96, 28, "#1e293b", tileSize),
+      // Twin viewport structural ribs strictly flanking bulkhead & viewport (|x| in [210, 246])
+      makeBoxMesh(-228, 130, -265, 36, 260, 40, "#334155", tileSize),
+      makeBoxMesh(228, 130, -265, 36, 260, 40, "#334155", tileSize),
+      // Overhead bridge beam resting cleanly atop ribs & viewport (y: [260, 298])
+      makeBoxMesh(0, 279, -265, 512, 38, 52, "#0f172a", tileSize),
+      // Central angled starship command console strictly in front of back bulkhead
+      makePrismMesh({
+        cx: 0, cy: 44, cz: -155, rx: 84, rz: 42, height: 88, sides: 4, yawDeg: 45, slopeZ: -0.22,
+        color: "#1e293b", topColor: accentColor,
+      }),
+      // Left & right tactical prism consoles flanking the command console
+      makePrismMesh({
+        cx: -185, cy: 48, cz: -145, rx: 64, rz: 44, height: 96, sides: 4, yawDeg: 25, slopeZ: -0.2,
+        color: "#0f172a", topColor: primaryColor,
+      }),
+      makePrismMesh({
+        cx: 185, cy: 48, cz: -145, rx: 64, rz: 44, height: 96, sides: 4, yawDeg: -25, slopeZ: -0.2,
+        color: "#0f172a", topColor: primaryColor,
+      }),
+    ];
+  }
+  return null;
+}
+
 function buildStageGeometry3D(stageId, accentColor = "#f59e0b", primaryColor = "#38bdf8") {
-  const specs = stageBoxSpecs(stageId, accentColor, primaryColor);
+  const isArchStage =
+    stageId === "cyber_lab_3d" ||
+    stageId === "courtroom_3d" ||
+    stageId === "bio_dome_3d" ||
+    stageId === "space_bridge_3d";
+  const maxStageFaces = isArchStage ? Math.min(160, LIMITS.MAX_3D_FACES) : LIMITS.MAX_3D_FACES;
+  const maxStageVerts = isArchStage ? Math.min(320, LIMITS.MAX_3D_VERTS) : LIMITS.MAX_3D_VERTS;
+  const specs = isArchStage ? null : stageBoxSpecs(stageId, accentColor, primaryColor);
+
   // Tile as finely as the LIMITS.MAX_3D_VERTS / MAX_3D_FACES budget allows
   let tile = STAGE_TILE_SIZE;
   for (let attempt = 0; attempt < 8; attempt += 1) {
-    const objects = specs.map((sp) => makeBoxMesh(...sp, tile));
+    const objects = isArchStage
+      ? buildArchitecturalStageObjects(stageId, accentColor, primaryColor, tile)
+      : specs.map((sp) => makeBoxMesh(...sp, tile));
     const faceCount = objects.reduce((n, o) => n + o.polys.length, 0);
     const vertexCount = objects.reduce((n, o) => n + o.vertexCount, 0);
-    if (faceCount <= LIMITS.MAX_3D_FACES && vertexCount <= LIMITS.MAX_3D_VERTS) {
+    if (faceCount <= maxStageFaces && vertexCount <= maxStageVerts) {
       return { objects, faceCount, vertexCount };
     }
     tile *= 1.5;
   }
-  const objects = specs.map((sp) => makeBoxMesh(...sp, 1e9));
+  const objects = isArchStage
+    ? buildArchitecturalStageObjects(stageId, accentColor, primaryColor, 1e9)
+    : specs.map((sp) => makeBoxMesh(...sp, 1e9));
   return {
     objects,
     faceCount: objects.reduce((n, o) => n + o.polys.length, 0),
@@ -654,18 +976,38 @@ function buildStageGeometry3D(stageId, accentColor = "#f59e0b", primaryColor = "
   };
 }
 
+function resolveStageLightDir(opts) {
+  if (opts.lightDir && typeof opts.lightDir === "object") {
+    return vec3Norm(opts.lightDir, DEFAULT_STAGE_LIGHT_DIR);
+  }
+  const deg = Number(opts.lighting?.keyAngleDeg);
+  if (Number.isFinite(deg)) {
+    const a = (finiteClamp(deg, -180, 180, -38) * Math.PI) / 180;
+    return vec3Norm({ x: Math.cos(a), y: -Math.sin(a), z: 0.42 }, DEFAULT_STAGE_LIGHT_DIR);
+  }
+  return DEFAULT_STAGE_LIGHT_DIR;
+}
+
 /**
- * Build the depth-ordered draw list of one of the 4 low-poly 3D stages: back-face culled, near-plane
- * clipped, cel-shaded tiles grouped per box; boxes ordered far-to-near with `sortBoxesFarToNear3D`
- * (optionally together with external `proxies` `{ id, min, max }` such as 3D actors), and tiles
- * ordered far-to-near inside each box. Returns `null` for unknown stages.
+ * Build the depth-ordered draw list of one of the 8 low-poly 3D stages: back-face culled, near-plane
+ * clipped, cel-shaded tiles (with optional dynamic `lighting_rig` direction & Beer-Lambert Oklab
+ * aerial-perspective depth haze) grouped per object; objects ordered far-to-near with
+ * `sortBoxesFarToNear3D` (optionally together with external `proxies` `{ id, min, max }` such as
+ * 3D actors), and tiles ordered far-to-near inside each object. Returns `null` for unknown stages.
  */
 export function buildStage3DDrawList(stageId, cam, opts = {}) {
   const key = safeString(stageId, "").toLowerCase();
   if (!cam || !SUPPORTED_STAGES_3D.includes(key)) return null;
   const accent = sanitizeCssColor(opts.accentColor, "#f59e0b");
   const primary = sanitizeCssColor(opts.primaryColor, "#38bdf8");
-  const lightDir = opts.lightDir || { x: -0.45, y: 0.78, z: 0.42 };
+  const lightDir = resolveStageLightDir(opts);
+  const hazeHex = sanitizeCssColor(opts.hazeColor ?? opts.lighting?.hazeHex, null);
+  const rawHazeDensity = opts.hazeDensity ?? opts.lighting?.hazeDensity;
+  const hazeDensity =
+    hazeHex && rawHazeDensity !== undefined && Number.isFinite(Number(rawHazeDensity))
+      ? finiteClamp(rawHazeDensity, 0, 0.02, 0)
+      : 0;
+  const applyDepthHaze = Boolean(hazeHex && hazeHex.startsWith("#") && hazeDensity > 0);
   const geom = buildStageGeometry3D(key, accent, primary);
 
   const objects = geom.objects.map((obj, objIndex) => {
@@ -677,11 +1019,21 @@ export function buildStage3DDrawList(stageId, cam, opts = {}) {
       if (clipped.length < 3) continue;
       const normalW = computeFaceNormal3D(poly.pts[0], poly.pts[1], poly.pts[2]);
       const cel = computeCelShadeBand(normalW, lightDir);
+      const avgDepth = clipped.reduce((s, p) => s + p.z, 0) / clipped.length;
+      let fill = shadeHexCel(poly.color, poly.emissive ? 1.08 : cel.factor);
+      if (applyDepthHaze && fill.startsWith("#")) {
+        const hazeAlpha = computeBeerLambertHaze(avgDepth, hazeDensity);
+        if (hazeAlpha > 0.001) {
+          fill = mixOklabHex(fill, hazeHex, hazeAlpha * 0.55);
+        }
+      }
       polys.push({
         cam: clipped,
         proj: clipped.map((p) => projectCameraPoint3D(p, cam)),
-        avgDepth: clipped.reduce((s, p) => s + p.z, 0) / clipped.length,
-        fill: shadeHexCel(poly.color, cel.factor),
+        avgDepth,
+        fill,
+        rimColor: poly.rimColor || null,
+        isBillboard: Boolean(poly.isBillboard),
         objIndex,
       });
     }
@@ -738,11 +1090,11 @@ function drawStageFloorGrid3D(ctx, cam, gridColor) {
 }
 
 function drawStagePolys3D(ctx, polys, inkColor) {
-  ctx.strokeStyle = inkColor;
-  ctx.lineWidth = 2;
   ctx.lineJoin = "round";
   for (const poly of polys) {
     ctx.fillStyle = poly.fill;
+    ctx.strokeStyle = poly.isBillboard && poly.rimColor ? poly.rimColor : inkColor;
+    ctx.lineWidth = poly.isBillboard ? 3 : 2;
     ctx.beginPath();
     ctx.moveTo(poly.proj[0].x, poly.proj[0].y);
     for (let i = 1; i < poly.proj.length; i += 1) {
@@ -751,6 +1103,30 @@ function drawStagePolys3D(ctx, polys, inkColor) {
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
+
+    // Crisp inner architectural rim line for holographic / display billboards (0 shadowBlur)
+    if (poly.isBillboard && poly.rimColor && poly.proj.length >= 3) {
+      let cx = 0;
+      let cy = 0;
+      for (let i = 0; i < poly.proj.length; i += 1) {
+        cx += poly.proj[i].x;
+        cy += poly.proj[i].y;
+      }
+      cx /= poly.proj.length;
+      cy /= poly.proj.length;
+      const inset = 0.08;
+      ctx.strokeStyle = poly.rimColor;
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      for (let i = 0; i < poly.proj.length; i += 1) {
+        const px = poly.proj[i].x + (cx - poly.proj[i].x) * inset;
+        const py = poly.proj[i].y + (cy - poly.proj[i].y) * inset;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.stroke();
+    }
   }
 }
 

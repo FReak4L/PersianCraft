@@ -21,6 +21,15 @@
         "max_beats": 120
       }
     },
+    "reel_remixer_director": {
+      "enabled": false,
+      "priority": 40,
+      "config": {
+        "adaptive_scdet_min": 6.0,
+        "adaptive_scdet_max": 30.0,
+        "zero_media_copy": true
+      }
+    },
     "elevenlabs_rest": {
       "enabled": true,
       "priority": 10,

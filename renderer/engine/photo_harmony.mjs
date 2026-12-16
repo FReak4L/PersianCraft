@@ -263,7 +263,10 @@ export function renderPhotoMediaMode(ctx, spec, env) {
   const dur = Math.max(1, Number(env.durationMs || 2500));
   const progress = finiteClamp(Number(env.localTimeMs || 0) / dur, 0, 1, 0);
 
-  const safeUrl = sanitizePlateAssetUrl(cfg.image_url || cfg.url || cfg.plate, env.bundleAssets ?? null);
+  const safeUrl = sanitizePlateAssetUrl(
+    cfg.image_url || cfg.url || cfg.plate || cfg.asset_id,
+    env.bundleAssets ?? null,
+  );
   const img = safeUrl ? getCachedPlateImage(safeUrl) : null;
   const harmony = analyzePhotoHarmony(safeUrl || mode, img);
 

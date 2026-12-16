@@ -7,6 +7,9 @@ import { evaluateSpringAt, quantizeOnTwos } from "../engine/spring.mjs";
 import { solveTwoBoneIK } from "../engine/ik2bone.mjs";
 import { evaluateEyeState } from "../engine/eye_fsm.mjs";
 import { LIMITS, finiteClamp, safePlainObject, safeString, sanitizeCssColor } from "../engine/safe_props.mjs";
+import { compileActorMacros } from "../engine/acting_macros.mjs";
+import { evaluateObjectTrack, resolveWordAnchorMs } from "../engine/keyframes.mjs";
+import { evaluateAttentionDirector, renderAttentionOverlay } from "../engine/attention_director.mjs";
 import { computeFootfallPlantsMs, evaluateActorKeyframes } from "../engine/char_keyframes.mjs";
 import { computeStudioActorRigLayout, renderStudioActor } from "../engine/char_anatomy.mjs";
 import { resolveAuraSpec } from "../engine/char_auras.mjs";
@@ -18,7 +21,11 @@ import {
 } from "../engine/multi_actor_stage.mjs";
 import { renderPostCameraSpeechBalloons } from "../engine/balloon_solver.mjs";
 import { renderBehindSubjectDepthText, solveSpatialPlacement } from "../engine/placement_solver.mjs";
-import { renderEnvironmentBackground, renderEnvironmentForeground } from "../engine/scene_environments.mjs";
+import {
+  renderEnvironmentBackground,
+  renderEnvironmentForeground,
+  sanitizePlateAssetUrl,
+} from "../engine/scene_environments.mjs";
 import { evaluateLightingRig } from "../engine/lighting_rig.mjs";
 import {
   DEPTH_PLANES,
@@ -26,6 +33,7 @@ import {
   renderStage3D,
   sortBoxesFarToNear3D,
 } from "../engine/proj3d.mjs";
+import { resolveLightDir3D } from "../engine/stickman_3d.mjs";
 import { renderPolytope4D } from "../engine/proj4d.mjs";
 import { evaluateTimeSculpt } from "../engine/time_sculpt.mjs";
 import {
@@ -284,28 +292,90 @@ export function drawPuppetMouth(ctx, { cx, mouthY, scale, viseme, palette, emoti
 
 /**
  * Build a shared 6-DOF 3D scene camera combining `beatProps.camera_3d`,
- * `timeSculpt.orbitAngleDeg`, and `state.camera.orbitDeg` so 3D stages,
- * `stickman_3d`, and `polytope_4d` orbit in exact lockstep.
+ * optional `beatProps.camera_3d_keyframes` (with `wordTimeline` / `on_word` anchors),
+ * `timeSculpt.orbitAngleDeg`, `state.camera.orbitDeg`, and subtle `attentionAimOffset`
+ * so 3D stages, `stickman_3d`, and `polytope_4d` orbit in exact lockstep.
  */
-function buildSceneCamera3D(beatProps, stateCamera, timeSculpt, width, height) {
+function buildSceneCamera3D(beatProps, stateCamera, timeSculpt, width, height, timingCtx = null) {
   const camCfg = safePlainObject(beatProps?.camera_3d);
   const rawTarget = safePlainObject(camCfg.target);
+  const baseTargetX = finiteClamp(rawTarget.x ?? 0, -4000, 4000, 0);
+  const baseTargetY = finiteClamp(rawTarget.y ?? 125, -4000, 4000, 125);
+  const baseTargetZ = finiteClamp(rawTarget.z ?? 0, -4000, 4000, 0);
+  const hasExplicitEye = Boolean(camCfg.eye && typeof camCfg.eye === "object");
+  const rawEye = hasExplicitEye ? safePlainObject(camCfg.eye) : Object.create(null);
+
+  const cam3dKfs = Array.isArray(beatProps?.camera_3d_keyframes)
+    ? beatProps.camera_3d_keyframes
+    : Array.isArray(camCfg.keyframes)
+      ? camCfg.keyframes
+      : null;
+
+  let eval3D = null;
+  if (cam3dKfs && cam3dKfs.length > 0) {
+    eval3D = evaluateObjectTrack(
+      cam3dKfs,
+      finiteClamp(timingCtx?.localTimeMs ?? 0, 0, 3_600_000, 0),
+      {
+        eye_x: finiteClamp(rawEye.x ?? 0, -20000, 20000, 0),
+        eye_y: finiteClamp(rawEye.y ?? (camCfg.elevation ?? 165), -20000, 20000, 165),
+        eye_z: finiteClamp(rawEye.z ?? (camCfg.radius ?? 540), -20000, 20000, 540),
+        target_x: baseTargetX,
+        target_y: baseTargetY,
+        target_z: baseTargetZ,
+        orbit_deg: finiteClamp(camCfg.orbit_deg ?? 0, -720, 720, 0),
+        radius: finiteClamp(camCfg.radius ?? 540, 120, 4000, 540),
+        elevation: finiteClamp(camCfg.elevation ?? 165, -800, 2000, 165),
+        fov_deg: finiteClamp(camCfg.fov_deg ?? 46, 18, 110, 46),
+        roll_deg: finiteClamp(camCfg.roll_deg ?? 0, -180, 180, 0),
+      },
+      {
+        durationMs: Math.max(1, finiteClamp(timingCtx?.durationMs ?? 3000, 1, 3_600_000, 3000)),
+        fps: finiteClamp(timingCtx?.fps ?? 60, 1, 120, 60),
+        wordTimeline: timingCtx?.wordTimeline ?? null,
+        beatStartMs: Math.max(0, finiteClamp(timingCtx?.beatStartMs ?? 0, 0, 3_600_000, 0)),
+        bounds: {
+          eye_x: [-20000, 20000],
+          eye_y: [-20000, 20000],
+          eye_z: [-20000, 20000],
+          target_x: [-4000, 4000],
+          target_y: [-4000, 4000],
+          target_z: [-4000, 4000],
+          orbit_deg: [-720, 720],
+          radius: [120, 4000],
+          elevation: [-800, 2000],
+          fov_deg: [18, 110],
+          roll_deg: [-180, 180],
+        },
+      },
+    );
+  }
+
   const target = {
-    x: finiteClamp(rawTarget.x ?? 0, -4000, 4000, 0),
-    y: finiteClamp(rawTarget.y ?? 125, -4000, 4000, 125),
-    z: finiteClamp(rawTarget.z ?? 0, -4000, 4000, 0),
+    x: finiteClamp(eval3D ? eval3D.target_x : baseTargetX, -4000, 4000, 0),
+    y: finiteClamp(eval3D ? eval3D.target_y : baseTargetY, -4000, 4000, 125),
+    z: finiteClamp(eval3D ? eval3D.target_z : baseTargetZ, -4000, 4000, 0),
   };
-  const baseOrbitDeg = finiteClamp(camCfg.orbit_deg ?? 0, -720, 720, 0);
+  const baseOrbitDeg = finiteClamp(eval3D ? eval3D.orbit_deg : (camCfg.orbit_deg ?? 0), -720, 720, 0);
   const sculptOrbitDeg = finiteClamp(timeSculpt?.orbitAngleDeg ?? 0, -720, 720, 0);
   const camOrbitDeg = finiteClamp(stateCamera?.orbitDeg ?? 0, -720, 720, 0);
   const totalOrbitRad = ((baseOrbitDeg + sculptOrbitDeg + camOrbitDeg) * Math.PI) / 180;
 
+  const kfsProvideEye = Boolean(
+    cam3dKfs &&
+      cam3dKfs.some(
+        (k) =>
+          k &&
+          typeof k === "object" &&
+          (k.eye_x !== undefined || k.eye_y !== undefined || k.eye_z !== undefined),
+      ),
+  );
+
   let eye;
-  if (camCfg.eye && typeof camCfg.eye === "object") {
-    const rawEye = safePlainObject(camCfg.eye);
-    const ex = finiteClamp(rawEye.x ?? 0, -20000, 20000, 0);
-    const ey = finiteClamp(rawEye.y ?? 165, -20000, 20000, 165);
-    const ez = finiteClamp(rawEye.z ?? 540, -20000, 20000, 540);
+  if (hasExplicitEye || kfsProvideEye) {
+    const ex = finiteClamp(eval3D ? eval3D.eye_x : (rawEye.x ?? 0), -20000, 20000, 0);
+    const ey = finiteClamp(eval3D ? eval3D.eye_y : (rawEye.y ?? 165), -20000, 20000, 165);
+    const ez = finiteClamp(eval3D ? eval3D.eye_z : (rawEye.z ?? 540), -20000, 20000, 540);
     if (Math.abs(totalOrbitRad) > 1e-4) {
       const dx = ex - target.x;
       const dz = ez - target.z;
@@ -320,8 +390,8 @@ function buildSceneCamera3D(beatProps, stateCamera, timeSculpt, width, height) {
       eye = { x: ex, y: ey, z: ez };
     }
   } else {
-    const radius = finiteClamp(camCfg.radius ?? 540, 120, 4000, 540);
-    const elevation = finiteClamp(camCfg.elevation ?? 165, -800, 2000, 165);
+    const radius = finiteClamp(eval3D ? eval3D.radius : (camCfg.radius ?? 540), 120, 4000, 540);
+    const elevation = finiteClamp(eval3D ? eval3D.elevation : (camCfg.elevation ?? 165), -800, 2000, 165);
     eye = {
       x: target.x + Math.sin(totalOrbitRad) * radius,
       y: elevation,
@@ -329,15 +399,21 @@ function buildSceneCamera3D(beatProps, stateCamera, timeSculpt, width, height) {
     };
   }
 
+  const aimOff = timingCtx?.attentionAimOffset;
+  const aimShiftX = aimOff ? finiteClamp(aimOff.x ?? 0, -0.04, 0.04, 0) : 0;
+  const aimShiftY = aimOff ? finiteClamp(aimOff.y ?? 0, -0.04, 0.04, 0) : 0;
+  const baseCenterX = camCfg.center_x !== undefined ? finiteClamp(camCfg.center_x, 0.1, 0.9, 0.5) : 0.5;
+  const baseCenterY = camCfg.center_y !== undefined ? finiteClamp(camCfg.center_y, 0.1, 0.9, 0.54) : 0.54;
+
   return createCamera3D({
     eye,
     target,
-    rollDeg: finiteClamp(camCfg.roll_deg ?? 0, -180, 180, 0),
-    fovDeg: finiteClamp(camCfg.fov_deg ?? 46, 18, 110, 46),
+    rollDeg: finiteClamp(eval3D ? eval3D.roll_deg : (camCfg.roll_deg ?? 0), -180, 180, 0),
+    fovDeg: finiteClamp(eval3D ? eval3D.fov_deg : (camCfg.fov_deg ?? 46), 18, 110, 46),
     width,
     height,
-    centerX: camCfg.center_x !== undefined ? width * finiteClamp(camCfg.center_x, 0.1, 0.9, 0.5) : width * 0.5,
-    centerY: camCfg.center_y !== undefined ? height * finiteClamp(camCfg.center_y, 0.1, 0.9, 0.54) : height * 0.54,
+    centerX: width * finiteClamp(baseCenterX - aimShiftX, 0.1, 0.9, baseCenterX),
+    centerY: height * finiteClamp(baseCenterY - aimShiftY, 0.1, 0.9, baseCenterY),
   });
 }
 
@@ -449,8 +525,68 @@ export function renderScene(ctx, sceneHostEl, state) {
   // Opt-in Studio Keyframed Stickman Multi-Actor Engine (`rig_mode === "stickman"` or `"stickman_3d"`).
   // Preserves SCENE_TYPES === 10 and 100% legacy backward compatibility.
   if (rigMode === "stickman" || rigMode === "stickman_3d") {
-    const hitStopState = beatProps.tactile_4d
-      ? evaluateTactileHitStop(localTimeMs, beatProps.tactile_4d)
+    const rawWordContainer =
+      Array.isArray(state?.timeline?.words)
+        ? state.timeline
+        : Array.isArray(state?.bundle?.word_timeline?.words)
+          ? state.bundle.word_timeline
+          : Array.isArray(state?.bundle?.timeline?.words)
+            ? state.bundle.timeline
+            : null;
+    const rawWordArray = rawWordContainer ? rawWordContainer.words : null;
+    const explicitWordClock = safeString(
+      rawWordContainer?.clockMode ?? rawWordContainer?.clock_mode,
+      "",
+    ).toLowerCase();
+    const isBeatLocalWords =
+      rawWordContainer?.local === true ||
+      explicitWordClock === "beat_local" ||
+      explicitWordClock === "local";
+    const wordTimeline = rawWordArray
+      ? { words: rawWordArray, clockMode: isBeatLocalWords ? "beat_local" : "global" }
+      : null;
+    const beatStartMs = Math.max(0, finiteClamp(state?.beat?.start_ms ?? 0, 0, 3_600_000, 0));
+    const explicitTactileImpacts = Array.isArray(beatProps.tactile_4d) ? beatProps.tactile_4d : [];
+    const beatFallbackMacros = Array.isArray(beatProps.acting_macros)
+      ? beatProps.acting_macros
+      : beatProps.acting_macro
+        ? [beatProps.acting_macro]
+        : null;
+    const attachBeatFallbackMacros = (actorObj, idx) => {
+      if (!beatFallbackMacros || idx !== 0 || !actorObj || typeof actorObj !== "object") {
+        return actorObj;
+      }
+      if (
+        (Array.isArray(actorObj.acting_macros) && actorObj.acting_macros.length > 0) ||
+        actorObj.acting_macro
+      ) {
+        return actorObj;
+      }
+      return { ...actorObj, acting_macros: beatFallbackMacros };
+    };
+    const preMacroActors =
+      Array.isArray(beatProps.actors) && beatProps.actors.length > 0
+        ? beatProps.actors.slice(0, LIMITS.MAX_ACTORS)
+        : [puppetCfg];
+    const preCompiledMacros = [];
+    const preMacroImpacts = [];
+    for (let mi = 0; mi < preMacroActors.length; mi += 1) {
+      const compiledPre = compileActorMacros(attachBeatFallbackMacros(preMacroActors[mi], mi), {
+        durationMs,
+        wordTimeline,
+        beatStartMs,
+      });
+      preCompiledMacros.push(compiledPre);
+      for (let k = 0; k < compiledPre.tactileImpacts.length; k += 1) {
+        preMacroImpacts.push(compiledPre.tactileImpacts[k]);
+      }
+    }
+    const hitStopImpacts =
+      explicitTactileImpacts.length > 0 || preMacroImpacts.length > 0
+        ? [...explicitTactileImpacts, ...preMacroImpacts]
+        : null;
+    const hitStopState = hitStopImpacts
+      ? evaluateTactileHitStop(localTimeMs, hitStopImpacts)
       : { frozen: false, effectiveTimeMs: localTimeMs, impactTimeMs: null, holdMs: 0 };
     const timeSculpt = beatProps.time_sculpt
       ? evaluateTimeSculpt(hitStopState.effectiveTimeMs, beatProps.time_sculpt, { durationMs })
@@ -464,9 +600,6 @@ export function renderScene(ctx, sceneHostEl, state) {
           eraProgress: 0,
         };
     const subjectTimeMs = timeSculpt.subjectTimeMs;
-    const tactileFoleyMarkers = beatProps.tactile_4d
-      ? emitTactileFoleyMarkers(beatProps.tactile_4d)
-      : [];
     const hasExplicitEnv = Boolean(
       safeString(beatProps.environment ?? puppetCfg.environment, ""),
     );
@@ -503,7 +636,10 @@ export function renderScene(ctx, sceneHostEl, state) {
       "cyber_server_room",
     ]);
     const lightingState = envCfg.lighting
-      ? evaluateLightingRig(envCfg.lighting, localTimeMs, durationMs)
+      ? evaluateLightingRig(envCfg.lighting, localTimeMs, durationMs, {
+          wordTimeline,
+          beatStartMs,
+        })
       : null;
     const lightingId = lightingState ? safeString(lightingState.id, "").toLowerCase() : "";
     const isDarkBg =
@@ -600,14 +736,19 @@ export function renderScene(ctx, sceneHostEl, state) {
       : 0.5;
     const rawActors =
       Array.isArray(beatProps.actors) && beatProps.actors.length > 0
-        ? beatProps.actors.slice(0, LIMITS.MAX_ACTORS)
+        ? beatProps.actors
+            .slice(0, LIMITS.MAX_ACTORS)
+            .map((a, idx) => attachBeatFallbackMacros(a, idx))
         : [
-            {
-              id: "actor_0",
-              speaker_id: speakerId,
-              x: defaultActorX,
-              ...puppetCfg,
-            },
+            attachBeatFallbackMacros(
+              {
+                id: "actor_0",
+                speaker_id: speakerId,
+                x: defaultActorX,
+                ...puppetCfg,
+              },
+              0,
+            ),
           ];
 
     // 3D/4D detection runs on the resolved actor list (covers `puppet.entity_type` when `actors`
@@ -625,9 +766,6 @@ export function renderScene(ctx, sceneHostEl, state) {
           return et === "stickman_3d" || et === "polytope_4d";
         }),
     );
-    const sceneCamera3D = has3DOr4DContent
-      ? buildSceneCamera3D(beatProps, state?.camera, timeSculpt, width, height)
-      : null;
 
     // Pure deterministic 180-degree Axis Continuity ledger derived from normalized beats (0 mutable state, 100% Seek Parity)
     const worldId = safeString(beatProps.world_id ?? state?.beat?.world_id, "");
@@ -708,6 +846,35 @@ export function renderScene(ctx, sceneHostEl, state) {
       worldId,
       worldAxisLedger,
     });
+
+    // Single stateless Viewer Eye-Tracking Attention Director seam (opt-in; zero drift on legacy beats)
+    const primarySlotX = finiteClamp(
+      rawActors[0]?.x ?? formationSlots[0]?.x ?? defaultActorX,
+      0.05,
+      0.95,
+      defaultActorX,
+    );
+    const attentionState = evaluateAttentionDirector(beatProps, {
+      localTimeMs: subjectTimeMs,
+      durationMs,
+      fps,
+      wordTimeline,
+      beatStartMs,
+      seed,
+      actorX: primarySlotX,
+      actorHeadY: finiteClamp((floorY / Math.max(1, height)) - 0.25, 0.2, 0.72, 0.42),
+    });
+
+    const sceneCamera3D = has3DOr4DContent
+      ? buildSceneCamera3D(beatProps, state?.camera, timeSculpt, width, height, {
+          localTimeMs: subjectTimeMs,
+          durationMs,
+          fps,
+          wordTimeline,
+          beatStartMs,
+          attentionAimOffset: attentionState.active ? attentionState.cameraAimOffset : null,
+        })
+      : null;
 
     const actorAnchors = Object.create(null);
     const evaluatedActors = [];
@@ -801,6 +968,9 @@ export function renderScene(ctx, sceneHostEl, state) {
         seed: seed + i * 17,
         isSpeaking: isActorSpeaking,
         speakerChangeMs: lastTransitionMs,
+        wordTimeline,
+        beatStartMs,
+        compiledMacros: preCompiledMacros[i] || null,
       });
 
       let footfallsMs = [];
@@ -840,6 +1010,30 @@ export function renderScene(ctx, sceneHostEl, state) {
         zOrder,
       });
     }
+
+    const macroTactileImpacts = [];
+    const macroFoleyMarkers = [];
+    for (let i = 0; i < evaluatedActors.length; i += 1) {
+      const ep = evaluatedActors[i].evalPose;
+      if (Array.isArray(ep.macroTactileImpacts)) {
+        for (let k = 0; k < ep.macroTactileImpacts.length; k += 1) {
+          macroTactileImpacts.push(ep.macroTactileImpacts[k]);
+        }
+      }
+      if (Array.isArray(ep.macroFoleyMarkers)) {
+        for (let k = 0; k < ep.macroFoleyMarkers.length; k += 1) {
+          macroFoleyMarkers.push(ep.macroFoleyMarkers[k]);
+        }
+      }
+    }
+    const mergedTactileImpacts =
+      explicitTactileImpacts.length > 0 || macroTactileImpacts.length > 0
+        ? [...explicitTactileImpacts, ...macroTactileImpacts]
+        : null;
+    const tactileFoleyMarkers = [
+      ...(explicitTactileImpacts.length > 0 ? emitTactileFoleyMarkers(explicitTactileImpacts) : []),
+      ...macroFoleyMarkers,
+    ].sort((a, b) => Number(a.t_ms ?? 0) - Number(b.t_ms ?? 0));
 
     // Resolve active speaker, live multi-actor Eye-Line matching & palette-based Active-Speaker Emphasis (0 globalAlpha!)
     const explicitActiveSpeaker = safeString(beatProps.active_speaker_id, "");
@@ -924,6 +1118,9 @@ export function renderScene(ctx, sceneHostEl, state) {
           camera3D: sceneCamera3D,
           echoTimesMs: timeSculpt.echoTimesMs,
           isSpeaking: item.isSpeaking,
+          wordTimeline,
+          beatStartMs,
+          compiledMacros: preCompiledMacros[item.origIndex] || null,
         });
         const rb = item.rig.computeBounds();
         const head = item.rig.getAnchor("head_center");
@@ -993,6 +1190,30 @@ export function renderScene(ctx, sceneHostEl, state) {
           eyeLineTargetId: eyeSolved.targetId,
         };
       }
+      if (
+        item.evalPose.gazeOverride !== null &&
+        item.evalPose.gazeOverride !== undefined &&
+        !safeString(item.aCfg.gaze_target, "")
+      ) {
+        item.aActing = {
+          ...item.aActing,
+          targetGazeX: finiteClamp(item.evalPose.gazeOverride, -0.62, 0.62, 0),
+          ...(item.evalPose.gazeOverrideY !== null && item.evalPose.gazeOverrideY !== undefined
+            ? { targetGazeY: finiteClamp(item.evalPose.gazeOverrideY, -0.45, 0.45, 0) }
+            : {}),
+        };
+      } else if (
+        attentionState.active &&
+        !safeString(item.aCfg.gaze_target, "") &&
+        !safeString(item.aCfg.look_at, "")
+      ) {
+        // Scientific Posner +180ms Gaze-Cueing: presenter eyes cue the upcoming focal anchor
+        item.aActing = {
+          ...item.aActing,
+          targetGazeX: finiteClamp(attentionState.cueGaze.x, -0.62, 0.62, 0),
+          targetGazeY: finiteClamp(attentionState.cueGaze.y, -0.45, 0.45, 0),
+        };
+      }
       if (!item.emphasisApplied) {
         applyEmphasisToItem(item);
       }
@@ -1029,6 +1250,12 @@ export function renderScene(ctx, sceneHostEl, state) {
       primaryColor: palette.primary,
       isDarkBg,
       proxies: depthProxies3D,
+      ...(lightingState
+        ? {
+            lighting: lightingState,
+            lightDir: resolveLightDir3D({ lighting: lightingState }).dir,
+          }
+        : {}),
     };
     // Stage boxes that lie behind every 3D proxy (plus the floor grid) draw first, on the SAME
     // MIDGROUND internal-camera plane as the actors so feet stay planted on the grid.
@@ -1154,6 +1381,9 @@ export function renderScene(ctx, sceneHostEl, state) {
             camera3D: sceneCamera3D,
             echoTimesMs: timeSculpt.echoTimesMs,
             isSpeaking: Boolean(!item.aMouth.listening && item.aMouth.viseme && item.aMouth.viseme !== "X"),
+            wordTimeline,
+            beatStartMs,
+            compiledMacros: preCompiledMacros[item.origIndex] || null,
           });
         }
         rig.renderAuraBack(ctx);
@@ -1234,8 +1464,11 @@ export function renderScene(ctx, sceneHostEl, state) {
         bodyArchetype: metrics.bodyArchetype || "classic_stick",
         ikGesture: metrics.ikGestureApplied || null,
         behavior: item.evalPose.behavior?.archetype || null,
+        actingMacros: Array.isArray(item.evalPose.appliedMacros) ? [...item.evalPose.appliedMacros] : [],
+        photoOverlay: item.evalPose.photoOverlay ?? null,
         eyeLineTargetId: item.aActing?.eyeLineTargetId ?? null,
         targetGazeX: Number((item.aActing?.targetGazeX ?? 0).toFixed(4)),
+        targetGazeY: Number((item.aActing?.targetGazeY ?? 0).toFixed(4)),
         activeSpeaker: item.aId === activeSpeakerActorId,
         paletteDimmed: Boolean(item.emphasis?.dimmed),
         axisSide: item.axisSide,
@@ -1303,7 +1536,7 @@ export function renderScene(ctx, sceneHostEl, state) {
     if (useInternalCamera && state?.camera) {
       applyInternalCanvasCamera(ctx, state.camera, DEPTH_PLANES.FOREGROUND, width, height);
     }
-    const suppressDefaultDesk = hasOpaquePhotoBg && !hasExplicitEnv;
+    const suppressDefaultDesk = Boolean(stage3DId) || (hasOpaquePhotoBg && !hasExplicitEnv);
     const fgPlateInfo = renderEnvironmentForeground(ctx, {
       envType,
       envCfg: suppressDefaultDesk ? { ...envCfg, desk: false } : envCfg,
@@ -1331,6 +1564,35 @@ export function renderScene(ctx, sceneHostEl, state) {
         photoModesRendered.push(pr.mode);
       }
     }
+    // Channel 11 (`photo_overlay`): render ONLY verified plate/bundle assets (never paint a blank fallback rect)
+    for (let i = 0; i < evaluatedActors.length; i += 1) {
+      const poId = evaluatedActors[i].evalPose?.photoOverlay;
+      if (!poId) continue;
+      const rawPoRef =
+        typeof poId === "object"
+          ? (poId.image_url ?? poId.url ?? poId.plate ?? poId.asset_id ?? "")
+          : poId;
+      const safePoUrl = sanitizePlateAssetUrl(rawPoRef, bundleAssetsRef);
+      if (!safePoUrl) continue;
+      const poSpec =
+        typeof poId === "object"
+          ? { ...poId, image_url: safePoUrl }
+          : {
+              mode: "cutout_sticker_interact",
+              image_url: safePoUrl,
+              x: finiteClamp(evaluatedActors[i].evalPose.xNorm >= 0.5 ? 0.24 : 0.76, 0.16, 0.84, 0.74),
+              y: 0.32,
+            };
+      const pr = renderPhotoMediaMode(ctx, poSpec, {
+        width,
+        height,
+        scale,
+        localTimeMs,
+        durationMs,
+        bundleAssets: bundleAssetsRef,
+      });
+      photoModesRendered.push(pr.mode || "cutout_sticker_interact");
+    }
     ctx.restore();
 
     const vfxSpec = beatProps.vfx_preset ?? beatProps.vfx ?? null;
@@ -1343,6 +1605,10 @@ export function renderScene(ctx, sceneHostEl, state) {
           seed,
         })
       : { rendered: false, preset: null, count: 0, deterministic: true };
+
+    const attentionOverlayInfo = attentionState.active
+      ? renderAttentionOverlay(ctx, attentionState, { width, height, isDarkBg })
+      : { rendered: false, focalPx: null };
 
     let textFxInfo = { rendered: false, fxId: null, code: null, text: "", progress: 0 };
     let textFxRect = null;
@@ -1359,14 +1625,42 @@ export function renderScene(ctx, sceneHostEl, state) {
           : resolvedPlacement?.rect && resolvedPlacement.mode !== "behind_subject_depth"
             ? resolvedPlacement.rect
             : { x: sx, y: sy, width: sw, height: Math.round(height * 0.13) };
+      let tfxTimeMs = localTimeMs;
+      let tfxDurationMs = durationMs;
+      let tfxAnchorStartMs = null;
+      const hasTfxWordAnchor =
+        safeString(tfxObj.on_word, "").length > 0 ||
+        (tfxObj.word_idx !== undefined && tfxObj.word_idx !== null);
+      if (hasTfxWordAnchor) {
+        const resolvedTfxStart = resolveWordAnchorMs(tfxObj, wordTimeline, {
+          beatStartMs,
+          durationMs,
+        });
+        if (resolvedTfxStart !== null) {
+          tfxAnchorStartMs = resolvedTfxStart;
+          tfxTimeMs = Math.max(0, localTimeMs - resolvedTfxStart);
+          tfxDurationMs = finiteClamp(
+            tfxObj.sweep_duration_ms ??
+              tfxObj.duration_ms ??
+              tfxObj.durationMs ??
+              Math.max(240, Math.min(900, durationMs - resolvedTfxStart)),
+            100,
+            60_000,
+            600,
+          );
+        }
+      }
       textFxInfo = renderTextFx(ctx, tfxObj, tfxText, textFxRect, {
-        timeMs: localTimeMs,
-        durationMs,
+        timeMs: tfxTimeMs,
+        durationMs: tfxDurationMs,
         seed,
         accentColor: palette.accent,
         isDarkBg,
         opacity: choreo.textAlpha,
       });
+      if (tfxAnchorStartMs !== null) {
+        textFxInfo = { ...textFxInfo, anchorStartMs: tfxAnchorStartMs };
+      }
     }
 
     const sceneFxInfo = beatProps.scene_fx
@@ -1379,8 +1673,8 @@ export function renderScene(ctx, sceneHostEl, state) {
         })
       : { rendered: false, activeIds: [], skippedCount: 0, wcagFlashSafe: true, details: [] };
 
-    const tactile4DInfo = beatProps.tactile_4d
-      ? renderTactile4DOverlay(ctx, beatProps.tactile_4d, {
+    const tactile4DInfo = mergedTactileImpacts
+      ? renderTactile4DOverlay(ctx, mergedTactileImpacts, {
           width,
           height,
           localTimeMs,
@@ -1516,6 +1810,8 @@ export function renderScene(ctx, sceneHostEl, state) {
       },
       tactileFoleyMarkers,
       vfx: vfxInfo,
+      attention: attentionState,
+      attentionOverlay: attentionOverlayInfo,
       textFx: textFxInfo,
       sceneFx: sceneFxInfo,
       behindSubjectTextRendered: Boolean(behindSubjectInfo.rendered),

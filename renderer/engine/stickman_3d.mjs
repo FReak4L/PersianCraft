@@ -56,7 +56,115 @@ export const SUPPORTED_3D_POSES = Object.freeze([
   "eureka_jump",
   "martial_guard",
   "hero_landing",
+  "desk_slam_3d",
+  "mic_drop_3d",
+  "shock_recoil_3d",
+  "thinking_chin_3d",
+  "whisper_lean_3d",
+  "triumph_arms_3d",
+  "facepalm_3d",
 ]);
+
+const POSE_2D_TO_3D_MAP = Object.freeze({
+  // Direct 2D pose & acting-macro mappings
+  stamp_slam: "desk_slam_3d",
+  desk_slam: "desk_slam_3d",
+  desk_lean: "desk_slam_3d",
+  desk_lean_forward: "desk_slam_3d",
+  type_laptop: "desk_slam_3d",
+  typing_laptop: "desk_slam_3d",
+  desk_open_ledger: "desk_slam_3d",
+  open_ledger: "desk_slam_3d",
+  mic_drop: "mic_drop_3d",
+  hands_on_head: "shock_recoil_3d",
+  hands_on_head_panic: "shock_recoil_3d",
+  shock_recoil: "shock_recoil_3d",
+  shrug: "shock_recoil_3d",
+  shrug_confused: "shock_recoil_3d",
+  thinking_chin: "thinking_chin_3d",
+  hold_phone: "thinking_chin_3d",
+  holding_phone: "thinking_chin_3d",
+  drink_coffee: "thinking_chin_3d",
+  whisper_cup: "whisper_lean_3d",
+  whisper_lean: "whisper_lean_3d",
+  bow_respect: "whisper_lean_3d",
+  cheer_arms_up: "triumph_arms_3d",
+  celebrate_arms_up: "triumph_arms_3d",
+  celebrate_both_up: "triumph_arms_3d",
+  jump_celebrate: "triumph_arms_3d",
+  megaphone_shout: "triumph_arms_3d",
+  lift_heavy: "triumph_arms_3d",
+  facepalm: "facepalm_3d",
+  slumped_exhausted: "facepalm_3d",
+  explain_point: "point_forward",
+  explain_point_right: "point_forward",
+  explain_point_left: "point_forward",
+  presenting_chart: "point_forward",
+  write_board: "point_forward",
+  chart_gesture: "point_forward",
+  thumbs_up: "point_forward",
+  thumbs_up_proud: "point_forward",
+  wave_hello: "point_forward",
+  handshake: "point_forward",
+  spotlight_reveal: "point_forward",
+  dramatic_reveal: "point_forward",
+  arms_crossed: "power_pose",
+  arms_crossed_smug: "power_pose",
+  stand_wide_power: "power_pose",
+  confident_hands_hips: "power_pose",
+  walk: "walk_cycle_3d",
+  run: "walk_cycle_3d",
+  walk_cycle: "walk_cycle_3d",
+  sprint_dash: "walk_cycle_3d",
+  sneak_tiptoe: "walk_cycle_3d",
+  point_up_eureka: "eureka_jump",
+  idea_eureka: "eureka_jump",
+  eureka: "eureka_jump",
+  jump_midair: "eureka_jump",
+  high_five: "eureka_jump",
+  shield_block: "martial_guard",
+  guard_brace: "martial_guard",
+  golf_swing: "martial_guard",
+  crouch_hide: "hero_landing",
+  kneel: "hero_landing",
+  jump_anticipation: "hero_landing",
+  stumble_trip: "hero_landing",
+  sit_floor_meditate: "hero_landing",
+  carry_box: "power_pose",
+  idle_confident: "confident_stand",
+  explain_open: "confident_stand",
+  stand_confident: "confident_stand",
+  sit_chair: "confident_stand",
+  sit_desk: "confident_stand",
+  lean_wall: "confident_stand",
+});
+
+/**
+ * Map any 2D pose, acting-macro upper/lower pose, or composite `"lower+upper"` name onto
+ * one of the 14 canonical 3D kinematic poses so all acting macros animate `stickman_3d`.
+ *
+ * @param {unknown} poseName
+ * @returns {string}
+ */
+export function map2DPoseTo3DPose(poseName) {
+  const raw = safeString(poseName, "confident_stand").toLowerCase();
+  if (SUPPORTED_3D_POSES.includes(raw)) {
+    return raw;
+  }
+  if (Object.hasOwn(POSE_2D_TO_3D_MAP, raw)) {
+    return POSE_2D_TO_3D_MAP[raw];
+  }
+  if (raw.includes("+")) {
+    const [low, up] = raw.split("+", 2);
+    const upMapped = up ? map2DPoseTo3DPose(up) : "confident_stand";
+    const lowMapped = low ? map2DPoseTo3DPose(low) : "confident_stand";
+    if (upMapped !== "confident_stand") {
+      return upMapped;
+    }
+    return lowMapped;
+  }
+  return "confident_stand";
+}
 
 /**
  * Analytical O(1) 3D two-bone inverse kinematics solver using the Law of Cosines + pole vector.
@@ -116,31 +224,18 @@ function rotateYPoint(pt, yawRad, ox = 0, oz = 0) {
 }
 
 /**
- * Evaluate the full 14-joint + 3-socket 3D skeleton at `timeMs` (pure stateless `f(t)`).
+ * Compute raw pre-IK 3D limb/torso target offsets for any of the 14 canonical 3D poses.
+ * Evaluating targets before 2-bone IK allows smooth `poseA -> poseB` blending with 100% rigid bone lengths.
+ *
+ * @param {string} poseName
+ * @param {number} u
+ * @param {number} timeSec
  */
-export function evaluateStickman3DSkeleton(actorCfg = {}, evalCtx = {}) {
-  const cfg = safePlainObject(actorCfg);
-  const timeSec = finiteClamp(evalCtx.timeMs ?? evalCtx.localTimeMs ?? 0, 0, 3_600_000, 0) / 1000;
-  const bodyScale = finiteClamp(cfg.scale ?? 1.0, 0.45, 2.0, 1.0);
-  const u = 38 * bodyScale; // 1 head-radius unit in 3D world coords
-  const wx = finiteClamp(cfg.world_x ?? 0, -2000, 2000, 0);
-  const wz = finiteClamp(cfg.world_z ?? 0, -2000, 2000, 0);
-  // 2D `facing: left|right` maps to a 3/4 turn when no explicit `yaw_deg` is authored
-  const facing = safeString(cfg.facing, "").toLowerCase();
-  const facingYawDeg = facing === "left" ? -40 : facing === "right" ? 40 : 0;
-  const yawRad = (finiteClamp(cfg.yaw_deg ?? facingYawDeg, -360, 360, facingYawDeg) * Math.PI) / 180;
-
-  const rawPose = safeString(cfg.pose_3d ?? cfg.pose ?? cfg.upper_pose, "confident_stand").toLowerCase();
-  const poseName = SUPPORTED_3D_POSES.includes(rawPose) ? rawPose : "confident_stand";
-  const emotion = safeString(cfg.emotion, "confident").toLowerCase();
-
-  // Subtle living breathing
-  const breath = Math.sin(timeSec * 2.2) * u * 0.055;
+function computePose3DTargets(poseName, u, timeSec) {
   let pelvisY = u * 2.48;
   let leanZ = u * 0.06;
   let leanX = 0;
 
-  // Limb IK target offsets relative to actor world anchor (wx, 0, wz)
   let lFootTgt = { x: -u * 0.44, y: 0, z: u * 0.04 };
   let rFootTgt = { x: u * 0.44, y: 0, z: -u * 0.04 };
   let lHandTgt = { x: -u * 0.92, y: u * 2.38, z: u * 0.34 };
@@ -173,8 +268,8 @@ export function evaluateStickman3DSkeleton(actorCfg = {}, evalCtx = {}) {
     pelvisY = u * 2.75 + hop * u * 0.72;
     lFootTgt = { x: -u * 0.52, y: hop * u * 0.65, z: -u * 0.28 };
     rFootTgt = { x: u * 0.52, y: hop * u * 0.85, z: u * 0.32 };
-    lHandTgt = { x: -u * 1.15, y: pelvisY + u * 2.2, z: u * 0.35 };
-    rHandTgt = { x: u * 1.15, y: pelvisY + u * 2.35, z: u * 0.45 };
+    lHandTgt = { x: -u * 1.48, y: pelvisY + u * 2.35, z: u * 0.14 };
+    rHandTgt = { x: u * 1.48, y: pelvisY + u * 2.48, z: u * 0.18 };
   } else if (poseName === "martial_guard") {
     pelvisY = u * 2.15;
     lFootTgt = { x: -u * 0.75, y: 0, z: u * 0.55 };
@@ -190,7 +285,147 @@ export function evaluateStickman3DSkeleton(actorCfg = {}, evalCtx = {}) {
     rHandTgt = { x: u * 0.42, y: u * 0.15, z: u * 0.95 };
     lHandTgt = { x: -u * 1.18, y: u * 2.15, z: -u * 0.48 };
     leanZ = u * 0.45;
+  } else if (poseName === "desk_slam_3d") {
+    pelvisY = u * 2.22;
+    leanZ = u * 0.42;
+    leanX = u * 0.08;
+    lFootTgt = { x: -u * 0.56, y: 0, z: -u * 0.16 };
+    rFootTgt = { x: u * 0.54, y: 0, z: u * 0.24 };
+    lHandTgt = { x: -u * 0.84, y: u * 2.48, z: u * 0.88 };
+    rHandTgt = { x: u * 0.52, y: u * 2.05, z: u * 1.15 };
+    headYawOffset = 0.06;
+  } else if (poseName === "mic_drop_3d") {
+    pelvisY = u * 2.46;
+    leanZ = -u * 0.18;
+    leanX = -u * 0.1;
+    lFootTgt = { x: -u * 0.5, y: 0, z: u * 0.12 };
+    rFootTgt = { x: u * 0.52, y: 0, z: -u * 0.12 };
+    lHandTgt = { x: -u * 0.66, y: u * 2.55, z: u * 0.18 };
+    rHandTgt = { x: u * 1.48, y: u * 3.55 + Math.sin(timeSec * 2.8) * u * 0.06, z: u * 0.72 };
+    headYawOffset = -0.18;
+  } else if (poseName === "shock_recoil_3d") {
+    pelvisY = u * 2.24;
+    leanZ = -u * 0.32;
+    lFootTgt = { x: -u * 0.72, y: 0, z: u * 0.34 };
+    rFootTgt = { x: u * 0.68, y: 0, z: -u * 0.24 };
+    lHandTgt = { x: -u * 0.82, y: u * 4.48, z: u * 0.22 };
+    rHandTgt = { x: u * 0.82, y: u * 4.48, z: u * 0.22 };
+  } else if (poseName === "thinking_chin_3d") {
+    pelvisY = u * 2.46;
+    leanZ = u * 0.08;
+    leanX = -u * 0.05;
+    lFootTgt = { x: -u * 0.42, y: 0, z: u * 0.06 };
+    rFootTgt = { x: u * 0.46, y: 0, z: -u * 0.08 };
+    lHandTgt = { x: u * 0.26, y: u * 3.12, z: u * 0.52 };
+    rHandTgt = { x: u * 0.12, y: u * 4.22, z: u * 0.62 };
+    headYawOffset = -0.14;
+  } else if (poseName === "whisper_lean_3d") {
+    pelvisY = u * 2.34;
+    leanZ = u * 0.48;
+    leanX = u * 0.08;
+    lFootTgt = { x: -u * 0.48, y: 0, z: -u * 0.22 };
+    rFootTgt = { x: u * 0.5, y: 0, z: u * 0.26 };
+    lHandTgt = { x: -u * 0.86, y: u * 2.52, z: u * 0.32 };
+    rHandTgt = { x: u * 0.36, y: u * 4.26, z: u * 1.02 };
+    headYawOffset = 0.12;
+  } else if (poseName === "triumph_arms_3d") {
+    const pump = Math.abs(Math.sin(timeSec * 3.8));
+    pelvisY = u * 2.58 + pump * u * 0.48;
+    leanZ = -u * 0.08;
+    lFootTgt = { x: -u * 0.56, y: pump * u * 0.42, z: -u * 0.14 };
+    rFootTgt = { x: u * 0.56, y: pump * u * 0.42, z: u * 0.14 };
+    lHandTgt = { x: -u * 1.52, y: pelvisY + u * 2.68 + pump * u * 0.2, z: u * 0.14 };
+    rHandTgt = { x: u * 1.52, y: pelvisY + u * 2.68 + pump * u * 0.2, z: u * 0.14 };
+  } else if (poseName === "facepalm_3d") {
+    pelvisY = u * 2.36;
+    leanZ = u * 0.26;
+    leanX = -u * 0.08;
+    lFootTgt = { x: -u * 0.44, y: 0, z: u * 0.02 };
+    rFootTgt = { x: u * 0.44, y: 0, z: -u * 0.04 };
+    lHandTgt = { x: -u * 0.78, y: u * 2.28, z: u * 0.24 };
+    rHandTgt = { x: u * 0.04, y: u * 4.62, z: u * 0.76 };
+    headYawOffset = 0.18;
   }
+
+  return { pelvisY, leanX, leanZ, lFootTgt, rFootTgt, lHandTgt, rHandTgt, headYawOffset };
+}
+
+function lerpScalar(a, b, t) {
+  return a + (b - a) * t;
+}
+
+function lerpVec3(a, b, t) {
+  return {
+    x: a.x + (b.x - a.x) * t,
+    y: a.y + (b.y - a.y) * t,
+    z: a.z + (b.z - a.z) * t,
+  };
+}
+
+/**
+ * Evaluate the full 14-joint + 3-socket 3D skeleton at `timeMs` (pure stateless `f(t)`).
+ * Supports smooth pre-IK `poseA -> poseB` interpolation (`poseBlend` in `[0, 1]`) so all
+ * limb lengths stay strictly rigid with zero stretching.
+ */
+export function evaluateStickman3DSkeleton(actorCfg = {}, evalCtx = {}) {
+  const cfg = safePlainObject(actorCfg);
+  const timeSec = finiteClamp(evalCtx.timeMs ?? evalCtx.localTimeMs ?? 0, 0, 3_600_000, 0) / 1000;
+  const bodyScale = finiteClamp(cfg.scale ?? 1.0, 0.45, 2.0, 1.0);
+  const u = 38 * bodyScale; // 1 head-radius unit in 3D world coords
+  const wx = finiteClamp(cfg.world_x ?? 0, -2000, 2000, 0);
+  const wz = finiteClamp(cfg.world_z ?? 0, -2000, 2000, 0);
+  // 2D `facing: left|right` maps to a 3/4 turn when no explicit `yaw_deg` is authored
+  const facing = safeString(cfg.facing, "").toLowerCase();
+  const facingYawDeg = facing === "left" ? -40 : facing === "right" ? 40 : 0;
+  const yawRad = (finiteClamp(cfg.yaw_deg ?? facingYawDeg, -360, 360, facingYawDeg) * Math.PI) / 180;
+
+  const rawPose = safeString(cfg.pose_3d ?? cfg.pose ?? cfg.upper_pose, "confident_stand").toLowerCase();
+  let poseName = map2DPoseTo3DPose(rawPose);
+  const emotion = safeString(cfg.emotion, "confident").toLowerCase();
+
+  // Subtle living breathing
+  const breath = Math.sin(timeSec * 2.2) * u * 0.055;
+
+  // Optional smooth 3D pose-to-pose interpolation (`poseA -> poseB` at `poseBlend` in [0, 1])
+  const rawPoseA = evalCtx.poseA ?? cfg.pose_a ?? cfg.poseA ?? null;
+  const rawPoseB = evalCtx.poseB ?? cfg.pose_b ?? cfg.poseB ?? null;
+  const rawBlend = evalCtx.poseBlend ?? cfg.pose_blend ?? cfg.poseBlend;
+  const hasBlend =
+    rawPoseA !== null &&
+    rawPoseA !== undefined &&
+    rawBlend !== undefined &&
+    rawBlend !== null &&
+    Number.isFinite(Number(rawBlend));
+
+  let targets;
+  if (hasBlend) {
+    const resolvedA = map2DPoseTo3DPose(rawPoseA);
+    const resolvedB = rawPoseB ? map2DPoseTo3DPose(rawPoseB) : poseName;
+    const blend = finiteClamp(rawBlend, 0, 1, 1);
+    poseName = resolvedB;
+    if (resolvedA === resolvedB || blend >= 0.9999) {
+      targets = computePose3DTargets(resolvedB, u, timeSec);
+    } else if (blend <= 0.0001) {
+      targets = computePose3DTargets(resolvedA, u, timeSec);
+    } else {
+      const tA = computePose3DTargets(resolvedA, u, timeSec);
+      const tB = computePose3DTargets(resolvedB, u, timeSec);
+      targets = {
+        pelvisY: lerpScalar(tA.pelvisY, tB.pelvisY, blend),
+        leanX: lerpScalar(tA.leanX, tB.leanX, blend),
+        leanZ: lerpScalar(tA.leanZ, tB.leanZ, blend),
+        lFootTgt: lerpVec3(tA.lFootTgt, tB.lFootTgt, blend),
+        rFootTgt: lerpVec3(tA.rFootTgt, tB.rFootTgt, blend),
+        lHandTgt: lerpVec3(tA.lHandTgt, tB.lHandTgt, blend),
+        rHandTgt: lerpVec3(tA.rHandTgt, tB.rHandTgt, blend),
+        headYawOffset: lerpScalar(tA.headYawOffset, tB.headYawOffset, blend),
+      };
+    }
+  } else {
+    targets = computePose3DTargets(poseName, u, timeSec);
+  }
+
+  const { pelvisY, leanX, leanZ, lFootTgt, rFootTgt, lHandTgt, rHandTgt, headYawOffset } = targets;
 
   const thighLen = u * 1.28;
   const shinLen = u * 1.26;
@@ -634,12 +869,17 @@ function renderSingleSkeleton3D(ctx, skel, cam, opts = {}) {
           const eyeLY = -hr * 0.08;
           const eyeR = Math.max(2.2, hr * 0.095);
           const lid = finiteClamp(finiteClamp(acting.lidScale ?? 1, 0.1, 1.5, 1) * emo.lid, 0.15, 1.4, 1);
-          const gazeShift = finiteClamp(acting.targetGazeX ?? 0, -1, 1, 0) * eyeR * 0.7;
+          const rawGazeX =
+            acting.targetGazeX ?? acting.gazeX ?? opts.gazeX ?? opts.actorCfg?.gaze_x ?? 0;
+          const rawGazeY =
+            acting.targetGazeY ?? acting.gazeY ?? opts.gazeY ?? opts.actorCfg?.gaze_y ?? 0;
+          const gazeShiftX = finiteClamp(rawGazeX, -1, 1, 0) * eyeR * 0.7;
+          const gazeShiftY = finiteClamp(rawGazeY, -1, 1, 0) * eyeR * 0.55;
 
           ctx.fillStyle = inkColor;
           ctx.beginPath();
           for (const dirSign of [-1, 1]) {
-            const e = P(faceShiftX + dirSign * eyeSpread + gazeShift, eyeLY);
+            const e = P(faceShiftX + dirSign * eyeSpread + gazeShiftX, eyeLY + gazeShiftY);
             if (Math.abs(lid - 1) > 1e-3 && typeof ctx.ellipse === "function") {
               ctx.moveTo(e.x + eyeR, e.y);
               ctx.ellipse(e.x, e.y, eyeR, eyeR * lid, roll, 0, Math.PI * 2);
@@ -753,15 +993,22 @@ export function renderStickman3D(ctx, opts = {}) {
       height,
     });
 
+  const poseBlendOpts = {
+    poseA: opts.poseA,
+    poseB: opts.poseB,
+    poseBlend: opts.poseBlend,
+  };
+
   // 1. Optional 4D Onion-Skin Echoes (`<= LIMITS.MAX_ONION_ECHOES = 3`, 0 offscreen buffers!)
   const echoTimes = Array.isArray(opts.echoTimesMs)
     ? opts.echoTimesMs.slice(0, LIMITS.MAX_ONION_ECHOES || 3)
     : [];
   const echoTints = ["#38bdf8", "#818cf8", "#f59e0b"];
   for (let ei = echoTimes.length - 1; ei >= 0; ei -= 1) {
-    const eSkel = evaluateStickman3DSkeleton(actorCfg, { timeMs: echoTimes[ei] });
+    const eSkel = evaluateStickman3DSkeleton(actorCfg, { ...poseBlendOpts, timeMs: echoTimes[ei] });
     renderSingleSkeleton3D(ctx, eSkel, cam, {
       ...opts,
+      actorCfg,
       isEcho: true,
       echoAlpha: 0.26 - ei * 0.06,
       echoTint: echoTints[ei % echoTints.length],
@@ -769,7 +1016,7 @@ export function renderStickman3D(ctx, opts = {}) {
   }
 
   // 2. Primary 3D skeleton
-  const skel = opts.skeleton || evaluateStickman3DSkeleton(actorCfg, { timeMs });
+  const skel = opts.skeleton || evaluateStickman3DSkeleton(actorCfg, { ...poseBlendOpts, timeMs });
   const suitColor = sanitizeCssColor(
     actorCfg.wardrobe?.primary_color ?? actorCfg.outfit_color ?? actorCfg.color,
     "#1e3a8a",
@@ -778,6 +1025,7 @@ export function renderStickman3D(ctx, opts = {}) {
   const accentColor = sanitizeCssColor(actorCfg.wardrobe?.accent_color ?? actorCfg.accent_color, "#f59e0b");
   const renderInfo = renderSingleSkeleton3D(ctx, skel, cam, {
     ...opts,
+    actorCfg,
     isEcho: false,
     suitColor,
     skinColor,

@@ -311,7 +311,7 @@ console.log(JSON.stringify({
 """
     res = _run_node_esm_json(script)
     assert res["jointCount"] == 17
-    assert res["poseCount"] == 7
+    assert res["poseCount"] >= 14
     assert all(c == 17 for c in res["poseJointCounts"].values())
     assert res["noNaN"] is True
     assert res["frontFaceVisible"] is True

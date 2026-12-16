@@ -17,6 +17,7 @@ from persiancraft.providers.director import (
     ManualEditorDirector,
     MarkdownVideoDirector,
 )
+from persiancraft.providers.director.reel_remixer import ReelRemixerDirector
 from persiancraft.providers.export import MultiPlatformExportProvider
 from persiancraft.providers.media import (
     CommercialMattingProvider,
@@ -65,10 +66,12 @@ def register_builtin_plugins(
         else bool(allow_unrestricted_licenses)
     )
     builtin_plugins = [
-        # 1. Director (interactive_handoff=10, manual_editor=20, markdown_video_director=30)
+        # 1. Director (interactive_handoff=10, manual_editor=20, markdown_video_director=30,
+        # reel_remixer_director=40 [opt-in])
         InteractiveHandoffDirector(),
         ManualEditorDirector(),
         MarkdownVideoDirector(),
+        ReelRemixerDirector(),
         # 2. Voice
         ElevenLabsRestVoiceProvider(settings=settings),
         GeminiFlashTtsProvider(settings=settings),
