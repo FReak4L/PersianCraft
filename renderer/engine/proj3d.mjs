@@ -1377,20 +1377,15 @@ export function renderWorldText3D(ctx, itemsInput, cam, opts = {}) {
     const tiltRad = (tiltDeg * Math.PI) / 180;
     const foreshortenX = Math.max(0.42, Math.cos(yawRad));
     const skewY = Math.sin(yawRad) * 0.18;
+    const clampToViewport = cfg.clamp_to_viewport !== false;
+    const maxTextW = Math.max(120, Math.round(cam.width * 0.62));
+    let drawX = proj.x;
+    const drawY = proj.y;
 
     if (ctx && typeof ctx.fillText === "function") {
       ctx.save();
       const prevA = Number.isFinite(Number(ctx.globalAlpha)) ? Number(ctx.globalAlpha) : 1;
       ctx.globalAlpha = prevA * opacity;
-      ctx.translate(proj.x, proj.y);
-      if (style === "floor_neon") {
-        // Foreshortened onto the 3D ground plane y = 0
-        ctx.transform(foreshortenX * popScale, skewY * popScale, -0.22 * popScale, 0.46 * popScale, 0, 0);
-      } else {
-        if (Math.abs(tiltRad) > 1e-4) ctx.rotate(tiltRad);
-        ctx.transform(foreshortenX * popScale, skewY * popScale, 0, popScale, 0, 0);
-      }
-
       try {
         ctx.direction = isRtl ? "rtl" : "ltr";
       } catch {
@@ -1401,11 +1396,38 @@ export function renderWorldText3D(ctx, itemsInput, cam, opts = {}) {
       ctx.textBaseline = "middle";
       ctx.lineJoin = "round";
 
-      const maxTextW = Math.max(120, Math.round(cam.width * 0.72));
-      const measuredW =
+      const rawMainW =
         typeof ctx.measureText === "function"
-          ? Math.min(maxTextW, Math.max(pxSize * 2.2, Number(ctx.measureText(text)?.width) || text.length * pxSize * 0.58))
-          : Math.min(maxTextW, Math.max(pxSize * 2.2, text.length * pxSize * 0.58));
+          ? Number(ctx.measureText(text)?.width) || text.length * pxSize * 0.58
+          : text.length * pxSize * 0.58;
+      const subSizeEst = subtext ? Math.max(12, Math.round(pxSize * 0.48)) : 0;
+      let rawSubW = 0;
+      if (subtext) {
+        ctx.font = `700 ${subSizeEst}px ${fontFamily}`;
+        rawSubW =
+          typeof ctx.measureText === "function"
+            ? Number(ctx.measureText(subtext)?.width) || subtext.length * subSizeEst * 0.58
+            : subtext.length * subSizeEst * 0.58;
+        ctx.font = `900 ${pxSize}px ${fontFamily}`;
+      }
+      const measuredW = Math.min(maxTextW, Math.max(pxSize * 2.2, rawMainW, rawSubW));
+      const padXEst = Math.max(16, Math.round(pxSize * 0.55));
+      const effHalfW = (measuredW + padXEst * 2) * 0.5 * foreshortenX * Math.max(1, popScale);
+      if (clampToViewport) {
+        const marginX = Math.max(24, Math.round(cam.width * 0.04));
+        const minX = marginX + effHalfW;
+        const maxX = cam.width - marginX - effHalfW;
+        drawX = minX <= maxX ? finiteClamp(proj.x, minX, maxX, cam.width * 0.5) : cam.width * 0.5;
+      }
+
+      ctx.translate(drawX, drawY);
+      if (style === "floor_neon") {
+        // Foreshortened onto the 3D ground plane y = 0
+        ctx.transform(foreshortenX * popScale, skewY * popScale, -0.22 * popScale, 0.46 * popScale, 0, 0);
+      } else {
+        if (Math.abs(tiltRad) > 1e-4) ctx.rotate(tiltRad);
+        ctx.transform(foreshortenX * popScale, skewY * popScale, 0, popScale, 0, 0);
+      }
 
       if (style === "holo_panel") {
         const subSize = subtext ? Math.max(12, Math.round(pxSize * 0.48)) : 0;
@@ -1530,8 +1552,8 @@ export function renderWorldText3D(ctx, itemsInput, cam, opts = {}) {
       id: item.id,
       style,
       text,
-      screenX: proj.x,
-      screenY: proj.y,
+      screenX: Number(drawX.toFixed(2)),
+      screenY: Number(drawY.toFixed(2)),
       depth: Number(depth.toFixed(2)),
       pxSize,
       popScale: Number(popScale.toFixed(3)),

@@ -103,6 +103,10 @@ const items = [
     id: "floor_lbl", text: "۱ ساعت = ۷ سال",
     x: 0, y: 4, z: 40, style: "floor_neon", size: 32, t_ms: 100,
   },
+  {
+    id: "edge_guard", text: "+۱۰٪ سود مرکب ماهانه",
+    x: 520, y: 180, z: 120, style: "floating_kpi", size: 36, t_ms: 100,
+  },
 ];
 
 const rEarly = renderWorldText3D(mkCtx(), items, cam, { timeMs: 50, lighting });
@@ -112,6 +116,7 @@ const rLate = renderWorldText3D(mkCtx(), items, cam, { timeMs: 3000, lighting })
 
 const farItem = rMidA.items.find((it) => it.id === "far_kpi");
 const nearItem = rMidA.items.find((it) => it.id === "near_holo");
+const edgeItem = rMidA.items.find((it) => it.id === "edge_guard");
 
 console.log(JSON.stringify({
   styleCount: SUPPORTED_WORLD_TEXT_STYLES.length,
@@ -120,6 +125,7 @@ console.log(JSON.stringify({
   lateHasNearHolo: rLate.items.some((it) => it.id === "near_holo"),
   nearLargerThanFar: Boolean(nearItem && farItem && nearItem.pxSize > farItem.pxSize),
   farDepthGtNearDepth: Boolean(nearItem && farItem && farItem.depth > nearItem.depth),
+  edgeClampedInsideViewport: Boolean(edgeItem && edgeItem.screenX > 100 && edgeItem.screenX < 980),
   seekParity: JSON.stringify(rMidA) === JSON.stringify(rMidB),
   usesVazirmatn: fonts.some((f) => f.includes("Vazirmatn")),
   fillTexts,
@@ -128,10 +134,11 @@ console.log(JSON.stringify({
     res = _run_node_esm_json(script)
     assert res["styleCount"] == 4
     assert res["earlyCount"] == 0
-    assert res["midCount"] == 4
+    assert res["midCount"] == 5
     assert res["lateHasNearHolo"] is False
     assert res["nearLargerThanFar"] is True
     assert res["farDepthGtNearDepth"] is True
+    assert res["edgeClampedInsideViewport"] is True
     assert res["seekParity"] is True
     assert res["usesVazirmatn"] is True
     assert res["fillTexts"] > 8
