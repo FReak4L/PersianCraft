@@ -1342,6 +1342,30 @@ export function renderScene(ctx, sceneHostEl, state) {
       : beatProps.vfx_3d
         ? [beatProps.vfx_3d]
         : [];
+    const positionalVfx3DIndices = new Set();
+    if (sceneCamera3D) {
+      for (let vi = 0; vi < rawVfx3DList.length; vi += 1) {
+        const vSpec =
+          typeof rawVfx3DList[vi] === "string"
+            ? { preset: rawVfx3DList[vi] }
+            : safePlainObject(rawVfx3DList[vi]);
+        if (safeString(vSpec.preset ?? vSpec.id ?? vSpec.type, "").toLowerCase() === "accretion_ring_3d") {
+          const cx = finiteClamp(vSpec.cx ?? 0, -2000, 2000, 0);
+          const cy = finiteClamp(vSpec.cy ?? 182, -1000, 2000, 182);
+          const cz = finiteClamp(vSpec.cz ?? -252, -2000, 2000, -252);
+          const rad = finiteClamp(vSpec.radius ?? 46, 16, 200, 46);
+          positionalVfx3DIndices.add(vi);
+          depthProxies3D.push({
+            id: `__vfx_3d_${vi}`,
+            min: { x: cx - rad * 1.4, y: cy - rad * 0.8, z: cz - 3 },
+            max: { x: cx + rad * 1.4, y: cy + rad * 0.8, z: cz + 3 },
+            item: null,
+            vfx3DSpec: vSpec,
+            vfx3DIndex: vi,
+          });
+        }
+      }
+    }
     const vfx3DReports = [];
     // Stage boxes that lie behind every 3D proxy (plus the floor grid) draw first, on the SAME
     // MIDGROUND internal-camera plane as the actors so feet stay planted on the grid.
@@ -1356,6 +1380,7 @@ export function renderScene(ctx, sceneHostEl, state) {
       }
       stage3DInfo = renderStage3D(ctx, stage3DId, sceneCamera3D, { ...stage3DOpts, phase: "behind" });
       for (let vi = 0; vi < rawVfx3DList.length; vi += 1) {
+        if (positionalVfx3DIndices.has(vi)) continue;
         const vr = renderWorldVfx3D(ctx, rawVfx3DList[vi], sceneCamera3D, {
           phase: "behind",
           splitDepth: vfx3DSplitDepth,
@@ -1373,6 +1398,7 @@ export function renderScene(ctx, sceneHostEl, state) {
         applyInternalCanvasCamera(ctx, state.camera, DEPTH_PLANES.MIDGROUND, width, height);
       }
       for (let vi = 0; vi < rawVfx3DList.length; vi += 1) {
+        if (positionalVfx3DIndices.has(vi)) continue;
         const vr = renderWorldVfx3D(ctx, rawVfx3DList[vi], sceneCamera3D, {
           phase: "behind",
           splitDepth: vfx3DSplitDepth,
@@ -1630,9 +1656,20 @@ export function renderScene(ctx, sceneHostEl, state) {
             ? drawActorItem(px.item)
             : px.worldTextSpec
               ? drawWorldTextProxy(px.worldTextSpec)
-              : drawPolytopeProp(),
+              : px.vfx3DSpec
+                ? (() => {
+                    const vr = renderWorldVfx3D(ctx, px.vfx3DSpec, sceneCamera3D, {
+                      phase: "all",
+                      timeMs: subjectTimeMs,
+                      seed: seed + (px.vfx3DIndex || 0) * 37,
+                      accentColor: palette.accent,
+                      primaryColor: palette.primary,
+                    });
+                    if (vr.rendered) vfx3DReports.push(vr);
+                  })()
+                : drawPolytopeProp(),
       }));
-      const hasPolyProxy = depthProxies3D.some((px) => !px.item && !px.worldTextSpec);
+      const hasPolyProxy = depthProxies3D.some((px) => !px.item && !px.worldTextSpec && !px.vfx3DSpec);
       if (beatProps.polytope_4d && !hasPolyProxy) drawPolytopeProp();
       if (stage3DId) {
         const rest = renderStage3D(ctx, stage3DId, sceneCamera3D, {
@@ -1654,6 +1691,7 @@ export function renderScene(ctx, sceneHostEl, state) {
       }
       // Foreground 3D world VFX (closer to lens than actor for genuine 3D parallax immersion!)
       for (let vi = 0; vi < rawVfx3DList.length; vi += 1) {
+        if (positionalVfx3DIndices.has(vi)) continue;
         const vr = renderWorldVfx3D(ctx, rawVfx3DList[vi], sceneCamera3D, {
           phase: "front",
           splitDepth: vfx3DSplitDepth,
