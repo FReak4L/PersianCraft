@@ -1,5 +1,27 @@
 # Changelog
 
+## [2.3.0](https://github.com/FReak4L/PersianCraft/compare/persiancraft-studio-v2.2.0...persiancraft-studio-v2.3.0) (2026-12-16)
+
+
+### Features
+
+* **renderer:** Phase 3 C3a — 3D/4D engine, stateless VFX, 16 Text FX, 12 Scene FX & audit hardening ([#65](https://github.com/FReak4L/PersianCraft/issues/65)) ([ea2efe6](https://github.com/FReak4L/PersianCraft/commit/ea2efe692cc8ebb2e06610592ab757a06eea3ffa))
+* **v8-wave1:** zero-dep alignment, Gate 4 QA, Persian traps, Skia karaoke, 2D lip-sync & DSP ([#54](https://github.com/FReak4L/PersianCraft/issues/54)) ([5fb021a](https://github.com/FReak4L/PersianCraft/commit/5fb021a3109ebdcf63ccb5bff84a2dc4e78a18cf))
+* **v8-wave2:** opt-in ONNX CPU reframe, real Ezafe, Piper Ceil, sherpa denoise, GigaAMVAD & hardsub shift ([#56](https://github.com/FReak4L/PersianCraft/issues/56)) ([9fcdfb7](https://github.com/FReak4L/PersianCraft/commit/9fcdfb7678e24090554db2a9a49ded58ea0725c9))
+* **v8-wave3:** Pure-ESM security foundation & Persian Lip-Sync v2 facial acting ([#57](https://github.com/FReak4L/PersianCraft/issues/57)) ([e057abe](https://github.com/FReak4L/PersianCraft/commit/e057abec926ada91ac6b62581f540515187f6260))
+* **v8-wave4:** Keyframe-First engine core, unified cinema camera, flexible cuts & 7 health fixes ([#58](https://github.com/FReak4L/PersianCraft/issues/58)) ([d1fe616](https://github.com/FReak4L/PersianCraft/commit/d1fe61689a95947d4479d4fe5d7775f8b7e0c229))
+* **v8-wave5:** studio keyframed stickman engine, 3-plane environments & Phase 0 PR B.1 hardening ([#59](https://github.com/FReak4L/PersianCraft/issues/59)) ([955c0f0](https://github.com/FReak4L/PersianCraft/commit/955c0f05596aee7c3e9187bdaee1cbe5b832620d))
+* **v9-phase1-c1a:** OFL font vault, 7 caption styles, unified camera/17 shots, 24 cuts, EntityRigInterface, 5-stage choreography & 3-tier pipeline ([#60](https://github.com/FReak4L/PersianCraft/issues/60)) ([b6b323d](https://github.com/FReak4L/PersianCraft/commit/b6b323d8fcff57d0a21e84d2aa223f5177a7eea2))
+* **v9-phase1-c1b:** 18 studio environments, Oklab lighting rig, cached textures, CPU-safe D6/D5 DoF, 6 real-photo modes, overlays dirty diffing & governor/queue backpressure ([#61](https://github.com/FReak4L/PersianCraft/issues/61)) ([f129e78](https://github.com/FReak4L/PersianCraft/commit/f129e781fff78a4d1b3ad83f5a73bfa22f50d25e))
+* **v9-phase2-c2a:** parametric muscle/wardrobe (84 pieces + 8 fabrics), 36 props, 24 hands, 6 IK gestures, 13x26 poses, 20 faces, 12 behaviors, 16 D4b auras & 3 Drop-In manifests ([#62](https://github.com/FReak4L/PersianCraft/issues/62)) ([b5a3028](https://github.com/FReak4L/PersianCraft/commit/b5a3028f2d9b7730b2bd6c59f2bafa8867aaab61))
+* **v9-phase2-c2b:** 8 multi-actor formations, eye-line/180-axis, post-camera balloons, 12 placement modes, 48 offline foley synths & shorts playbook ([#64](https://github.com/FReak4L/PersianCraft/issues/64)) ([f224039](https://github.com/FReak4L/PersianCraft/commit/f2240397d0ed2d627f6db18730ec4686a57e9f36))
+* **v9-phase3-c3b:** hierarchical keyframes v2, 16 acting macros, 14 3D poses, 8 3D stages, Posner eye-tracking & adaptive scdet ReelRemixer ([#66](https://github.com/FReak4L/PersianCraft/issues/66)) ([1963151](https://github.com/FReak4L/PersianCraft/commit/1963151ce4b8a429d63dd3576048b7a71a0d6fb9))
+
+
+### Bug Fixes
+
+* **v9-phase1:** align render_tier QA/hybrid/parity, wire photo_media sanitization & cap lighting keyframes ([#63](https://github.com/FReak4L/PersianCraft/issues/63)) ([0e25270](https://github.com/FReak4L/PersianCraft/commit/0e2527077c02923458831c96ec7803748e78ecec))
+
 ## [2.2.0](https://github.com/FReak4L/PersianCraft/compare/persiancraft-studio-v2.1.0...persiancraft-studio-v2.2.0) (2026-12-14)
 
 
