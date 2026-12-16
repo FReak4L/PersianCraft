@@ -65,6 +65,15 @@ export const SUPPORTED_3D_POSES = Object.freeze([
   "facepalm_3d",
 ]);
 
+export const SUPPORTED_3D_PROPS = Object.freeze([
+  "laser_pointer",
+  "gold_coin",
+  "holo_tablet",
+  "energy_orb",
+  "mic_3d",
+  "briefcase_3d",
+]);
+
 const POSE_2D_TO_3D_MAP = Object.freeze({
   // Direct 2D pose & acting-macro mappings
   stamp_slam: "desk_slam_3d",
@@ -760,6 +769,27 @@ function renderSingleSkeleton3D(ctx, skel, cam, opts = {}) {
     depth: camJ.head.z - skel.headRadiusWorld * 0.15,
   });
 
+  // Optional articulated 3D hand prop (`prop_3d`) depth-sorted cleanly with limbs & torso
+  const rawProp3D = safeString(opts.actorCfg?.prop_3d ?? opts.prop3d, "").toLowerCase();
+  const activeProp3D = !isEcho && SUPPORTED_3D_PROPS.includes(rawProp3D) ? rawProp3D : null;
+  if (activeProp3D) {
+    const useLeft = safeString(opts.actorCfg?.prop_hand ?? opts.propHand, "right").toLowerCase() === "left";
+    const wristKey = useLeft ? "lWrist" : "rWrist";
+    const elbowKey = useLeft ? "lElbow" : "rElbow";
+    const wristCam = camJ[wristKey];
+    const elbowCam = camJ[elbowKey];
+    primitives.push({
+      kind: "prop_3d",
+      id: `prop:${activeProp3D}`,
+      propId: activeProp3D,
+      wristCam,
+      elbowCam,
+      wristWorld: j[wristKey],
+      elbowWorld: j[elbowKey],
+      depth: wristCam.z - u * 0.14,
+    });
+  }
+
   // Painter's algorithm: far-to-near in camera depth
   primitives.sort((a, b) => b.depth - a.depth);
 
@@ -783,7 +813,7 @@ function renderSingleSkeleton3D(ctx, skel, cam, opts = {}) {
           ink: isEcho ? echoTint : inkColor,
           isEcho,
         });
-        // Accent tie on front of torso when facing camera
+        // Structured 3D blazer collar, lapels, tie knot & pocket square on front of torso when facing camera
         const tieSeg =
           !isEcho && prim.id === "torso" && faceVisible
             ? clipSegmentNearPlaneT(camJ.chest, camJ.pelvis, cam.zNear)
@@ -794,16 +824,225 @@ function renderSingleSkeleton3D(ctx, skel, cam, opts = {}) {
           const capR = maxScreenRadius3D(cam);
           const tS = Math.min(tieTop.scale, capR / Math.max(1e-3, u));
           const bS = Math.min(tieBot.scale, capR / Math.max(1e-3, u));
+          const topX = tieTop.x - sideDot * u * 0.14 * tS;
+          const topY = tieTop.y + u * 0.04 * tS;
+          const botX = tieBot.x - sideDot * u * 0.12 * bS;
+          const botY = tieBot.y - u * 0.14 * bS;
+          const lapelSpan = u * 0.34 * tS * Math.max(0.45, faceDot);
+          const lapelMidY = topY + (botY - topY) * 0.42;
+
           ctx.save();
+          // Crisp white shirt V-insert under jacket collar
+          ctx.fillStyle = "#f8fafc";
+          ctx.beginPath();
+          ctx.moveTo(topX - lapelSpan * 0.62, topY);
+          ctx.lineTo(topX + lapelSpan * 0.62, topY);
+          ctx.lineTo(topX, lapelMidY + u * 0.12 * tS);
+          ctx.closePath();
+          ctx.fill();
+
+          // Left & right sculpted blazer lapels
+          ctx.fillStyle = shadeHexCel(suitColor, 1.18);
+          ctx.strokeStyle = inkColor;
+          ctx.lineWidth = Math.max(1.4, u * 0.045 * tS);
+          ctx.beginPath();
+          ctx.moveTo(topX - lapelSpan * 0.62, topY);
+          ctx.lineTo(topX - lapelSpan * 1.05, topY + u * 0.24 * tS);
+          ctx.lineTo(topX - lapelSpan * 0.18, lapelMidY + u * 0.16 * tS);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.moveTo(topX + lapelSpan * 0.62, topY);
+          ctx.lineTo(topX + lapelSpan * 1.05, topY + u * 0.24 * tS);
+          ctx.lineTo(topX + lapelSpan * 0.18, lapelMidY + u * 0.16 * tS);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+
+          // Tapered tie polygon + crisp center rib stroke (preserves exact near-plane clip contract)
+          const tieW = Math.min(capR * 0.24, Math.max(3.5, u * 0.12 * tS));
+          const tieStartY = tieTop.y + u * 0.1 * tS;
+          const tieEndY = tieBot.y - u * 0.18 * bS;
+          ctx.fillStyle = accentColor;
+          ctx.strokeStyle = inkColor;
+          ctx.lineWidth = Math.max(1.2, tieW * 0.24);
+          ctx.beginPath();
+          ctx.moveTo(topX - tieW * 0.55, tieStartY);
+          ctx.lineTo(topX + tieW * 0.55, tieStartY);
+          ctx.lineTo(botX + tieW * 0.85, tieEndY - tieW * 0.7);
+          ctx.lineTo(botX, tieEndY);
+          ctx.lineTo(botX - tieW * 0.85, tieEndY - tieW * 0.7);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+
           ctx.strokeStyle = accentColor;
           ctx.lineWidth = Math.min(capR * 0.3, Math.max(3, u * 0.14 * tS));
           ctx.lineCap = "round";
           ctx.beginPath();
-          ctx.moveTo(tieTop.x - sideDot * u * 0.14 * tS, tieTop.y + u * 0.1 * tS);
-          ctx.lineTo(tieBot.x - sideDot * u * 0.12 * bS, tieBot.y - u * 0.18 * bS);
+          ctx.moveTo(topX, tieStartY);
+          ctx.lineTo(botX, tieEndY);
           ctx.stroke();
+
+          // Crisp chest pocket square accent
+          const pktX = topX + lapelSpan * 0.62;
+          const pktY = lapelMidY + u * 0.04 * tS;
+          ctx.fillStyle = accentColor;
+          ctx.beginPath();
+          ctx.moveTo(pktX - tieW * 0.7, pktY);
+          ctx.lineTo(pktX + tieW * 0.7, pktY);
+          ctx.lineTo(pktX + tieW * 0.25, pktY - tieW * 0.95);
+          ctx.closePath();
+          ctx.fill();
           ctx.restore();
         }
+      } else if (prim.kind === "prop_3d" && prim.wristCam.z >= cam.zNear) {
+        const wp = projectCameraPoint3D(prim.wristCam, cam);
+        const ep =
+          prim.elbowCam.z >= cam.zNear
+            ? projectCameraPoint3D(prim.elbowCam, cam)
+            : { x: wp.x - 10, y: wp.y + 10 };
+        const dirAngle = Math.atan2(wp.y - ep.y, wp.x - ep.x);
+        const pScale = Math.min(maxScreenRadius3D(cam) / Math.max(1e-3, u), wp.scale);
+        const timeSec = finiteClamp(opts.timeMs ?? 0, 0, 3_600_000, 0) / 1000;
+        const propId = prim.propId;
+        ctx.save();
+        if (propId === "laser_pointer") {
+          const wandLen = Math.max(14, u * 0.78 * pScale);
+          const beamLen = Math.max(48, u * 3.2 * pScale);
+          ctx.translate(wp.x, wp.y);
+          ctx.rotate(dirAngle);
+          // Metallic baton body
+          ctx.strokeStyle = "#cbd5e1";
+          ctx.lineWidth = Math.max(3, u * 0.11 * pScale);
+          ctx.lineCap = "round";
+          ctx.beginPath();
+          ctx.moveTo(-wandLen * 0.25, 0);
+          ctx.lineTo(wandLen, 0);
+          ctx.stroke();
+          // Bright crisp laser beam + target dot (0 blur!)
+          ctx.strokeStyle = "rgba(248, 113, 113, 0.35)";
+          ctx.lineWidth = Math.max(5, u * 0.18 * pScale);
+          ctx.beginPath();
+          ctx.moveTo(wandLen, 0);
+          ctx.lineTo(wandLen + beamLen, 0);
+          ctx.stroke();
+          ctx.strokeStyle = "#fef08a";
+          ctx.lineWidth = Math.max(2, u * 0.06 * pScale);
+          ctx.beginPath();
+          ctx.moveTo(wandLen, 0);
+          ctx.lineTo(wandLen + beamLen, 0);
+          ctx.stroke();
+          ctx.fillStyle = "#ef4444";
+          ctx.beginPath();
+          ctx.arc(wandLen + beamLen, 0, Math.max(4, u * 0.14 * pScale), 0, Math.PI * 2);
+          ctx.fill();
+        } else if (propId === "gold_coin") {
+          const r = Math.max(10, u * 0.44 * pScale);
+          const spin = Math.abs(Math.cos(timeSec * 3.8));
+          const rx = Math.max(3, r * Math.max(0.28, spin));
+          const cx = wp.x + Math.cos(dirAngle) * r * 0.9;
+          const cy = wp.y + Math.sin(dirAngle) * r * 0.5 - r * 0.85;
+          ctx.fillStyle = "#b45309";
+          ctx.beginPath();
+          if (typeof ctx.ellipse === "function") ctx.ellipse(cx + 3, cy, rx, r, 0, 0, Math.PI * 2);
+          else ctx.arc(cx + 3, cy, r * 0.8, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = "#facc15";
+          ctx.strokeStyle = "#fef08a";
+          ctx.lineWidth = Math.max(2, r * 0.14);
+          ctx.beginPath();
+          if (typeof ctx.ellipse === "function") ctx.ellipse(cx, cy, rx, r, 0, 0, Math.PI * 2);
+          else ctx.arc(cx, cy, r * 0.8, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          // Inner gleam bar
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(cx - rx * 0.18, cy - r * 0.45, Math.max(2, rx * 0.36), r * 0.9);
+        } else if (propId === "holo_tablet") {
+          const tw = Math.max(24, u * 1.18 * pScale);
+          const th = Math.max(18, u * 0.86 * pScale);
+          ctx.translate(wp.x + tw * 0.22, wp.y - th * 0.35);
+          ctx.rotate(-0.18);
+          ctx.fillStyle = "rgba(8, 47, 73, 0.86)";
+          ctx.strokeStyle = "#38bdf8";
+          ctx.lineWidth = Math.max(2.2, u * 0.07 * pScale);
+          ctx.beginPath();
+          if (typeof ctx.roundRect === "function") ctx.roundRect(-tw * 0.5, -th * 0.5, tw, th, 8);
+          else ctx.rect(-tw * 0.5, -th * 0.5, tw, th);
+          ctx.fill();
+          ctx.stroke();
+          // Mini holographic chart bars inside tablet
+          const barW = tw * 0.16;
+          for (let bi = 0; bi < 3; bi += 1) {
+            const bh = th * (0.28 + bi * 0.16 + 0.08 * Math.sin(timeSec * 3.5 + bi));
+            ctx.fillStyle = bi === 2 ? accentColor : "#38bdf8";
+            ctx.fillRect(-tw * 0.32 + bi * barW * 1.5, th * 0.32 - bh, barW, bh);
+          }
+        } else if (propId === "energy_orb") {
+          const r = Math.max(11, u * 0.48 * pScale);
+          const pulse = 1 + 0.1 * Math.sin(timeSec * 5.2);
+          const ox = wp.x + Math.cos(dirAngle) * r * 1.1;
+          const oy = wp.y + Math.sin(dirAngle) * r * 0.6 - r * 0.8;
+          ctx.fillStyle = "rgba(56, 189, 248, 0.25)";
+          ctx.beginPath();
+          ctx.arc(ox, oy, r * 1.45 * pulse, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = "#0ea5e9";
+          ctx.strokeStyle = "#e0f2fe";
+          ctx.lineWidth = Math.max(2, r * 0.12);
+          ctx.beginPath();
+          ctx.arc(ox, oy, r * 0.92 * pulse, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = "#ffffff";
+          ctx.beginPath();
+          ctx.arc(ox - r * 0.2, oy - r * 0.2, r * 0.34, 0, Math.PI * 2);
+          ctx.fill();
+        } else if (propId === "mic_3d") {
+          const mLen = Math.max(14, u * 0.68 * pScale);
+          const mRad = Math.max(5, u * 0.22 * pScale);
+          ctx.translate(wp.x, wp.y);
+          ctx.rotate(dirAngle - 0.5);
+          ctx.strokeStyle = "#1e293b";
+          ctx.lineWidth = Math.max(4, u * 0.15 * pScale);
+          ctx.lineCap = "round";
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.lineTo(mLen, 0);
+          ctx.stroke();
+          ctx.fillStyle = "#94a3b8";
+          ctx.strokeStyle = inkColor;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(mLen + mRad * 0.6, 0, mRad, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.strokeStyle = accentColor;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(mLen + mRad * 0.6, -mRad);
+          ctx.lineTo(mLen + mRad * 0.6, mRad);
+          ctx.stroke();
+        } else if (propId === "briefcase_3d") {
+          const bw = Math.max(24, u * 1.25 * pScale);
+          const bh = Math.max(18, u * 0.88 * pScale);
+          const bx = wp.x - bw * 0.5;
+          const by = wp.y + u * 0.12 * pScale;
+          ctx.fillStyle = "#451a03";
+          ctx.strokeStyle = inkColor;
+          ctx.lineWidth = Math.max(2, u * 0.06 * pScale);
+          ctx.beginPath();
+          if (typeof ctx.roundRect === "function") ctx.roundRect(bx, by, bw, bh, 6);
+          else ctx.rect(bx, by, bw, bh);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = accentColor;
+          ctx.fillRect(wp.x - bw * 0.12, by + bh * 0.34, bw * 0.24, Math.max(3, bh * 0.14));
+        }
+        ctx.restore();
       } else if (prim.kind === "cap" && prim.camPt.z >= cam.zNear) {
         const cp = projectCameraPoint3D(prim.camPt, cam);
         const cr = Math.min(maxScreenRadius3D(cam), Math.max(3, prim.radiusWorld * cp.scale));
@@ -890,6 +1129,22 @@ function renderSingleSkeleton3D(ctx, skel, cam, opts = {}) {
           }
           ctx.fill();
 
+          // Crisp eye specular catchlights (keeps 3D character expressive at phone scale)
+          if (lid >= 0.42) {
+            const glR = Math.max(1.2, eyeR * 0.34);
+            ctx.fillStyle = "#ffffff";
+            ctx.beginPath();
+            for (const dirSign of [-1, 1]) {
+              const gPt = P(
+                faceShiftX + dirSign * eyeSpread + gazeShiftX - eyeR * 0.28,
+                eyeLY + gazeShiftY - eyeR * 0.28,
+              );
+              ctx.moveTo(gPt.x + glR, gPt.y);
+              ctx.arc(gPt.x, gPt.y, glR, 0, Math.PI * 2);
+            }
+            ctx.fill();
+          }
+
           // Expressive arched eyebrows (emotion tilt + acting brow lifts in 2D-rig px @ headR 84)
           const browHalf = hr * 0.13 * Math.max(0.45, faceDot);
           const liftScale = hr / 84;
@@ -971,7 +1226,7 @@ function renderSingleSkeleton3D(ctx, skel, cam, opts = {}) {
     ctx.restore();
   }
 
-  return { faceVisible, faceDot: Number(faceDot.toFixed(4)) };
+  return { faceVisible, faceDot: Number(faceDot.toFixed(4)), prop3D: activeProp3D };
 }
 
 /**
@@ -1088,6 +1343,7 @@ export function renderStickman3D(ctx, opts = {}) {
     faceDot: renderInfo.faceDot,
     echoCount: echoTimes.length,
     poseName: skel.poseName,
+    prop3D: renderInfo.prop3D || null,
     jointCount: STICKMAN_3D_JOINTS.length,
     auraApplied: safeString(actorCfg.aura || actorCfg.aura_preset, "none"),
     bodyArchetype: "stickman_3d",

@@ -29,9 +29,13 @@ import {
 import { evaluateLightingRig } from "../engine/lighting_rig.mjs";
 import {
   DEPTH_PLANES,
+  computeWorldTextBounds3D,
   createCamera3D,
   renderStage3D,
+  renderWorldText3D,
+  renderWorldVfx3D,
   sortBoxesFarToNear3D,
+  worldToCamera3D,
 } from "../engine/proj3d.mjs";
 import { resolveLightDir3D } from "../engine/stickman_3d.mjs";
 import { renderPolytope4D } from "../engine/proj4d.mjs";
@@ -1219,9 +1223,10 @@ export function renderScene(ctx, sceneHostEl, state) {
       }
     }
 
-    // World-space depth proxies for the shared 3D camera: 3D/4D actors + the `polytope_4d` prop
-    // are depth-sorted together with the `stage_3d` boxes (far-to-near, separating-plane order).
+    // World-space depth proxies for the shared 3D camera: 3D/4D actors + `polytope_4d` prop
+    // + true 3D world-space text signs (`world_texts_3d`) are depth-sorted together with `stage_3d`!
     const depthProxies3D = [];
+    const resolvedWorldTexts3D = [];
     if (sceneCamera3D) {
       for (const item of evaluatedActors) {
         const wb = item.rigEval?.worldBounds3D;
@@ -1244,12 +1249,71 @@ export function renderScene(ctx, sceneHostEl, state) {
           });
         }
       }
+      const rawWorldTexts = Array.isArray(beatProps.world_texts_3d)
+        ? beatProps.world_texts_3d.slice(0, 12)
+        : beatProps.world_texts_3d && typeof beatProps.world_texts_3d === "object"
+          ? [beatProps.world_texts_3d]
+          : [];
+      for (let wi = 0; wi < rawWorldTexts.length; wi += 1) {
+        const wt = safePlainObject(rawWorldTexts[wi]);
+        if (!safeString(wt.text, "")) continue;
+        let resolvedStart = finiteClamp(wt.t_ms ?? wt.start_ms ?? 0, 0, 3_600_000, 0);
+        const hasWtWord =
+          safeString(wt.on_word, "").length > 0 || (wt.word_idx !== undefined && wt.word_idx !== null);
+        if (hasWtWord) {
+          const anchorMs = resolveWordAnchorMs(wt, wordTimeline, { beatStartMs, durationMs });
+          if (anchorMs !== null) resolvedStart = anchorMs;
+        }
+        const wtResolved = { ...wt, _resolvedStartMs: resolvedStart };
+        const hasEnd = wt.end_ms !== undefined && wt.end_ms !== null && Number.isFinite(Number(wt.end_ms));
+        const endMs = hasEnd ? finiteClamp(wt.end_ms, resolvedStart + 60, 3_600_000, 3_600_000) : Infinity;
+        if (localTimeMs < resolvedStart || localTimeMs > endMs) continue;
+        const wb = computeWorldTextBounds3D(wtResolved, { timeMs: subjectTimeMs, index: wi });
+        const proxyId = `__world_text_3d_${wi}`;
+        resolvedWorldTexts3D.push({ proxyId, spec: wtResolved, index: wi });
+        depthProxies3D.push({
+          id: proxyId,
+          min: wb.min,
+          max: wb.max,
+          item: null,
+          worldTextSpec: wtResolved,
+        });
+      }
     }
+
+    // Optional animated 3D stage options (e.g., `chart_arena_3d` growing bars synced to beat / on_word!)
+    const rawStage3DAnim = safePlainObject(beatProps.stage_3d_options);
+    let computedBarGrowth;
+    if (Array.isArray(rawStage3DAnim.bar_growth)) {
+      computedBarGrowth = rawStage3DAnim.bar_growth;
+    } else if (rawStage3DAnim.bar_growth === "animate" || (rawStage3DAnim.bar_growth && typeof rawStage3DAnim.bar_growth === "object")) {
+      const bgCfg = typeof rawStage3DAnim.bar_growth === "object" ? rawStage3DAnim.bar_growth : {};
+      const fromG = finiteClamp(bgCfg.from ?? 0.16, 0.12, 1.0, 0.16);
+      const toG = finiteClamp(bgCfg.to ?? 1.0, 0.12, 1.35, 1.0);
+      const staggerMs = finiteClamp(bgCfg.stagger_ms ?? 260, 0, 2000, 260);
+      const riseDur = finiteClamp(bgCfg.duration_ms ?? 900, 120, 10_000, 900);
+      let baseStart = finiteClamp(bgCfg.start_ms ?? 120, 0, 60_000, 120);
+      if (safeString(bgCfg.on_word, "").length > 0 || bgCfg.word_idx !== undefined) {
+        const wMs = resolveWordAnchorMs(bgCfg, wordTimeline, { beatStartMs, durationMs });
+        if (wMs !== null) baseStart = wMs;
+      }
+      computedBarGrowth = [0, 1, 2, 3, 4].map((bi) => {
+        const u = finiteClamp((localTimeMs - (baseStart + bi * staggerMs)) / riseDur, 0, 1, 0);
+        const eased = 1 - Math.pow(1 - u, 3);
+        return Number((fromG + (toG - fromG) * eased).toFixed(4));
+      });
+    } else if (rawStage3DAnim.bar_growth !== undefined && Number.isFinite(Number(rawStage3DAnim.bar_growth))) {
+      computedBarGrowth = finiteClamp(rawStage3DAnim.bar_growth, 0.12, 1.35, 1.0);
+    }
+
     const stage3DOpts = {
       accentColor: palette.accent,
       primaryColor: palette.primary,
       isDarkBg,
       proxies: depthProxies3D,
+      ...(computedBarGrowth !== undefined ? { barGrowth: computedBarGrowth } : {}),
+      ...(Array.isArray(rawStage3DAnim.bar_heights) ? { barHeights: rawStage3DAnim.bar_heights } : {}),
+      ...(Array.isArray(rawStage3DAnim.bar_colors) ? { barColors: rawStage3DAnim.bar_colors } : {}),
       ...(lightingState
         ? {
             lighting: lightingState,
@@ -1257,6 +1321,28 @@ export function renderScene(ctx, sceneHostEl, state) {
           }
         : {}),
     };
+    // Compute 3D depth split plane for `vfx_3d` (behind vs in-front-of primary 3D actor)
+    let vfx3DSplitDepth = 520;
+    if (sceneCamera3D) {
+      const first3DProxy = depthProxies3D.find((px) => px.item);
+      if (first3DProxy) {
+        const midPt = {
+          x: (first3DProxy.min.x + first3DProxy.max.x) * 0.5,
+          y: (first3DProxy.min.y + first3DProxy.max.y) * 0.5,
+          z: (first3DProxy.min.z + first3DProxy.max.z) * 0.5,
+        };
+        const cMid = worldToCamera3D(midPt, sceneCamera3D);
+        if (Number.isFinite(cMid.z) && cMid.z >= sceneCamera3D.zNear) {
+          vfx3DSplitDepth = cMid.z;
+        }
+      }
+    }
+    const rawVfx3DList = Array.isArray(beatProps.vfx_3d)
+      ? beatProps.vfx_3d.slice(0, 3)
+      : beatProps.vfx_3d
+        ? [beatProps.vfx_3d]
+        : [];
+    const vfx3DReports = [];
     // Stage boxes that lie behind every 3D proxy (plus the floor grid) draw first, on the SAME
     // MIDGROUND internal-camera plane as the actors so feet stay planted on the grid.
     let stage3DInfo = { rendered: false, stageId: null, faceCount: 0, vertexCount: 0 };
@@ -1269,6 +1355,34 @@ export function renderScene(ctx, sceneHostEl, state) {
         ctx.globalAlpha = choreo.bgAlpha;
       }
       stage3DInfo = renderStage3D(ctx, stage3DId, sceneCamera3D, { ...stage3DOpts, phase: "behind" });
+      for (let vi = 0; vi < rawVfx3DList.length; vi += 1) {
+        const vr = renderWorldVfx3D(ctx, rawVfx3DList[vi], sceneCamera3D, {
+          phase: "behind",
+          splitDepth: vfx3DSplitDepth,
+          timeMs: subjectTimeMs,
+          seed: seed + vi * 37,
+          accentColor: palette.accent,
+          primaryColor: palette.primary,
+        });
+        if (vr.rendered) vfx3DReports.push(vr);
+      }
+      ctx.restore();
+    } else if (sceneCamera3D && rawVfx3DList.length > 0) {
+      ctx.save();
+      if (useInternalCamera && state?.camera) {
+        applyInternalCanvasCamera(ctx, state.camera, DEPTH_PLANES.MIDGROUND, width, height);
+      }
+      for (let vi = 0; vi < rawVfx3DList.length; vi += 1) {
+        const vr = renderWorldVfx3D(ctx, rawVfx3DList[vi], sceneCamera3D, {
+          phase: "behind",
+          splitDepth: vfx3DSplitDepth,
+          timeMs: subjectTimeMs,
+          seed: seed + vi * 37,
+          accentColor: palette.accent,
+          primaryColor: palette.primary,
+        });
+        if (vr.rendered) vfx3DReports.push(vr);
+      }
       ctx.restore();
     }
 
@@ -1488,6 +1602,7 @@ export function renderScene(ctx, sceneHostEl, state) {
       ctx.globalAlpha = choreo.actorAlpha;
     }
     let polytope4DInfo = { rendered: false, preset: null, vertexCount: 0, edgeCount: 0 };
+    const worldTexts3DReports = [];
     const drawPolytopeProp = () => {
       polytope4DInfo = renderPolytope4D(ctx, beatProps.polytope_4d, sceneCamera3D, {
         width,
@@ -1495,14 +1610,29 @@ export function renderScene(ctx, sceneHostEl, state) {
         timeMs: subjectTimeMs,
       });
     };
+    const drawWorldTextProxy = (spec) => {
+      const r = renderWorldText3D(ctx, [spec], sceneCamera3D, {
+        timeMs: localTimeMs,
+        motionTimeMs: subjectTimeMs,
+        lighting: lightingState,
+        accentColor: palette.accent,
+        primaryColor: palette.primary,
+      });
+      if (r.items.length > 0) worldTexts3DReports.push(...r.items);
+    };
     if (sceneCamera3D) {
-      // One far-to-near ordering for stage boxes + 3D/4D actors + the 4D prop (camera depth),
-      // then screen-plane (2D) actors on top in their authored z_depth order.
+      // One far-to-near ordering for stage boxes + 3D/4D actors + 4D prop + 3D world-space signs
+      // (camera depth), then foreground 3D VFX in front of actors, then 2D screen-plane actors.
       const proxiesWithDraw = depthProxies3D.map((px) => ({
         ...px,
-        draw: () => (px.item ? drawActorItem(px.item) : drawPolytopeProp()),
+        draw: () =>
+          px.item
+            ? drawActorItem(px.item)
+            : px.worldTextSpec
+              ? drawWorldTextProxy(px.worldTextSpec)
+              : drawPolytopeProp(),
       }));
-      const hasPolyProxy = depthProxies3D.some((px) => !px.item);
+      const hasPolyProxy = depthProxies3D.some((px) => !px.item && !px.worldTextSpec);
       if (beatProps.polytope_4d && !hasPolyProxy) drawPolytopeProp();
       if (stage3DId) {
         const rest = renderStage3D(ctx, stage3DId, sceneCamera3D, {
@@ -1521,6 +1651,18 @@ export function renderScene(ctx, sceneHostEl, state) {
       } else {
         const order = sortBoxesFarToNear3D(proxiesWithDraw, sceneCamera3D.eye, sceneCamera3D.forward);
         for (const idx of order) proxiesWithDraw[idx].draw();
+      }
+      // Foreground 3D world VFX (closer to lens than actor for genuine 3D parallax immersion!)
+      for (let vi = 0; vi < rawVfx3DList.length; vi += 1) {
+        const vr = renderWorldVfx3D(ctx, rawVfx3DList[vi], sceneCamera3D, {
+          phase: "front",
+          splitDepth: vfx3DSplitDepth,
+          timeMs: subjectTimeMs,
+          seed: seed + vi * 37,
+          accentColor: palette.accent,
+          primaryColor: palette.primary,
+        });
+        if (vr.rendered) vfx3DReports.push(vr);
       }
       const drawn3D = new Set(depthProxies3D.filter((px) => px.item).map((px) => px.item.aId));
       for (const item of drawQueue) {
@@ -1611,55 +1753,150 @@ export function renderScene(ctx, sceneHostEl, state) {
       : { rendered: false, focalPx: null };
 
     let textFxInfo = { rendered: false, fxId: null, code: null, text: "", progress: 0 };
-    let textFxRect = null;
-    if (beatProps.text_fx && choreo.textAlpha > 0.05) {
-      const tfxObj = typeof beatProps.text_fx === "string" ? { id: beatProps.text_fx } : safePlainObject(beatProps.text_fx);
-      const tfxText = safeString(tfxObj.text ?? beatProps.headline ?? beatProps.title ?? state?.beat?.display_text, "");
+    const textFxLayersReports = [];
+    const textFxRects = [];
+    if (choreo.textAlpha > 0.05) {
+      const textFxEntries = [];
+      if (beatProps.text_fx) {
+        textFxEntries.push({
+          raw: beatProps.text_fx,
+          isPrimary: true,
+        });
+      }
+      if (Array.isArray(beatProps.text_fx_layers)) {
+        for (const entry of beatProps.text_fx_layers.slice(0, 4)) {
+          if (entry) textFxEntries.push({ raw: entry, isPrimary: false });
+        }
+      }
       const safeAreaRef = safePlainObject(state?.safeArea);
       const sx = finiteClamp(safeAreaRef.x ?? Math.round(width * 0.06), 0, width * 0.4, Math.round(width * 0.06));
       const sy = finiteClamp(safeAreaRef.y ?? Math.round(height * 0.13), 0, height * 0.4, Math.round(height * 0.13));
       const sw = finiteClamp(safeAreaRef.width ?? Math.round(width * 0.88), 120, width, Math.round(width * 0.88));
-      textFxRect =
-        tfxObj.rect && typeof tfxObj.rect === "object"
-          ? tfxObj.rect
-          : resolvedPlacement?.rect && resolvedPlacement.mode !== "behind_subject_depth"
-            ? resolvedPlacement.rect
-            : { x: sx, y: sy, width: sw, height: Math.round(height * 0.13) };
-      let tfxTimeMs = localTimeMs;
-      let tfxDurationMs = durationMs;
-      let tfxAnchorStartMs = null;
-      const hasTfxWordAnchor =
-        safeString(tfxObj.on_word, "").length > 0 ||
-        (tfxObj.word_idx !== undefined && tfxObj.word_idx !== null);
-      if (hasTfxWordAnchor) {
-        const resolvedTfxStart = resolveWordAnchorMs(tfxObj, wordTimeline, {
-          beatStartMs,
-          durationMs,
-        });
-        if (resolvedTfxStart !== null) {
-          tfxAnchorStartMs = resolvedTfxStart;
-          tfxTimeMs = Math.max(0, localTimeMs - resolvedTfxStart);
+      const textObstacles = [];
+
+      for (let ti = 0; ti < textFxEntries.length; ti += 1) {
+        const { raw, isPrimary } = textFxEntries[ti];
+        const tfxObj = typeof raw === "string" ? { id: raw } : safePlainObject(raw);
+        const tfxText = safeString(
+          tfxObj.text ?? (isPrimary ? (beatProps.headline ?? beatProps.title ?? state?.beat?.display_text) : ""),
+          "",
+        );
+        // Optional per-layer time window (`t_ms`/`start_ms`/`on_word` .. `end_ms`)
+        let tfxTimeMs = localTimeMs;
+        let tfxDurationMs = durationMs;
+        let tfxAnchorStartMs = null;
+        let tfxVisible = true;
+        const hasTfxWordAnchor =
+          safeString(tfxObj.on_word, "").length > 0 ||
+          (tfxObj.word_idx !== undefined && tfxObj.word_idx !== null);
+        const hasExplicitStart =
+          tfxObj.t_ms !== undefined || tfxObj.start_ms !== undefined;
+        if (hasTfxWordAnchor) {
+          const resolvedTfxStart = resolveWordAnchorMs(tfxObj, wordTimeline, {
+            beatStartMs,
+            durationMs,
+          });
+          if (resolvedTfxStart !== null) {
+            tfxAnchorStartMs = resolvedTfxStart;
+            if ((!isPrimary || tfxObj.hide_before_start) && localTimeMs < resolvedTfxStart) tfxVisible = false;
+            tfxTimeMs = Math.max(0, localTimeMs - resolvedTfxStart);
+            tfxDurationMs = finiteClamp(
+              tfxObj.sweep_duration_ms ??
+                tfxObj.duration_ms ??
+                tfxObj.durationMs ??
+                Math.max(240, Math.min(900, durationMs - resolvedTfxStart)),
+              100,
+              60_000,
+              600,
+            );
+          }
+        } else if (hasExplicitStart) {
+          const stMs = finiteClamp(tfxObj.t_ms ?? tfxObj.start_ms ?? 0, 0, 3_600_000, 0);
+          tfxAnchorStartMs = stMs;
+          if (localTimeMs < stMs) tfxVisible = false;
+          tfxTimeMs = Math.max(0, localTimeMs - stMs);
           tfxDurationMs = finiteClamp(
-            tfxObj.sweep_duration_ms ??
-              tfxObj.duration_ms ??
-              tfxObj.durationMs ??
-              Math.max(240, Math.min(900, durationMs - resolvedTfxStart)),
+            tfxObj.sweep_duration_ms ?? tfxObj.duration_ms ?? tfxObj.durationMs ?? 650,
             100,
             60_000,
-            600,
+            650,
           );
         }
-      }
-      textFxInfo = renderTextFx(ctx, tfxObj, tfxText, textFxRect, {
-        timeMs: tfxTimeMs,
-        durationMs: tfxDurationMs,
-        seed,
-        accentColor: palette.accent,
-        isDarkBg,
-        opacity: choreo.textAlpha,
-      });
-      if (tfxAnchorStartMs !== null) {
-        textFxInfo = { ...textFxInfo, anchorStartMs: tfxAnchorStartMs };
+        const hasEndMs = tfxObj.end_ms !== undefined && tfxObj.end_ms !== null && Number.isFinite(Number(tfxObj.end_ms));
+        if (hasEndMs && localTimeMs > Number(tfxObj.end_ms)) {
+          tfxVisible = false;
+        }
+        if (!tfxVisible) continue;
+
+        // Dynamic multi-zone spatial placement (supports all 12 `placement_solver` modes, actor anchors & anti-collision!)
+        let itemRect;
+        let itemRotDeg = finiteClamp(tfxObj.rotation_deg ?? tfxObj.rotationDeg ?? 0, -180, 180, 0);
+        let itemPlacementMode = safeString(tfxObj.placement_mode ?? tfxObj.placementMode, "").toLowerCase();
+        if (tfxObj.rect && typeof tfxObj.rect === "object") {
+          itemRect = tfxObj.rect;
+        } else if (itemPlacementMode && itemPlacementMode !== "behind_subject_depth") {
+          const anchorActorId = safeString(tfxObj.anchor_actor ?? tfxObj.actor_id, "");
+          const anchorMetrics = anchorActorId ? actorAnchors[anchorActorId] : actorAnchors.__default;
+          const anchorPart = safeString(tfxObj.anchor_part, "head").toLowerCase();
+          const anchorPt = anchorMetrics
+            ? anchorPart === "right_hand"
+              ? anchorMetrics.rightHand
+              : anchorPart === "left_hand"
+                ? anchorMetrics.leftHand
+                : anchorPart === "chest"
+                  ? anchorMetrics.chestCenter
+                  : anchorMetrics.headCenter
+            : null;
+          const solved = solveSpatialPlacement(itemPlacementMode, {
+            width,
+            height,
+            safeArea: state?.safeArea,
+            subjectBoxes,
+            obstacles: textObstacles,
+            anchorPoint: anchorPt,
+            side: safeString(tfxObj.side, "right"),
+          });
+          itemRect =
+            solved.subRects && safeString(tfxObj.side, "").toLowerCase() === "left"
+              ? solved.subRects.left
+              : solved.subRects && safeString(tfxObj.side, "").toLowerCase() === "right"
+                ? solved.subRects.right
+                : solved.rect;
+          if (Math.abs(itemRotDeg) < 0.01 && solved.rotationDeg) {
+            itemRotDeg = solved.rotationDeg;
+          }
+        } else if (isPrimary && resolvedPlacement?.rect && resolvedPlacement.mode !== "behind_subject_depth") {
+          itemRect = resolvedPlacement.rect;
+          if (Math.abs(itemRotDeg) < 0.01 && resolvedPlacement.rotationDeg) {
+            itemRotDeg = resolvedPlacement.rotationDeg;
+          }
+        } else {
+          itemRect = { x: sx, y: sy, width: sw, height: Math.round(height * 0.13) };
+        }
+
+        const itemInfo = renderTextFx(ctx, tfxObj, tfxText, itemRect, {
+          timeMs: tfxTimeMs,
+          durationMs: tfxDurationMs,
+          seed: seed + ti * 13,
+          accentColor: palette.accent,
+          isDarkBg,
+          opacity: choreo.textAlpha,
+          rotationDeg: itemRotDeg,
+        });
+        const annotated = {
+          ...itemInfo,
+          ...(tfxAnchorStartMs !== null ? { anchorStartMs: tfxAnchorStartMs } : {}),
+          ...(itemPlacementMode ? { placementMode: itemPlacementMode } : {}),
+          rect: itemRect,
+        };
+        if (isPrimary) {
+          textFxInfo = annotated;
+        }
+        if (annotated.rendered) {
+          textFxLayersReports.push(annotated);
+          textFxRects.push(itemRect);
+          textObstacles.push(itemRect);
+        }
       }
     }
 
@@ -1748,12 +1985,12 @@ export function renderScene(ctx, sceneHostEl, state) {
         }
         balloonObstacles.push(obsRect);
       }
-      if (textFxInfo.rendered && textFxRect) {
+      for (const rectItem of textFxRects) {
         let tfxObs = {
-          x: Math.round(Number(textFxRect.x || 0)),
-          y: Math.round(Number(textFxRect.y || 0)),
-          width: Math.max(1, Math.round(Number(textFxRect.width || 0))),
-          height: Math.max(1, Math.round(Number(textFxRect.height || 0))),
+          x: Math.round(Number(rectItem.x || 0)),
+          y: Math.round(Number(rectItem.y || 0)),
+          width: Math.max(1, Math.round(Number(rectItem.width || 0))),
+          height: Math.max(1, Math.round(Number(rectItem.height || 0))),
         };
         // Text FX is painted in canvas space AFTER the internal-camera passes, so it only needs
         // projecting when a CSS camera transforms the canvas (balloon layer is not transformed).
@@ -1802,6 +2039,8 @@ export function renderScene(ctx, sceneHostEl, state) {
       activeSpeakerActorId,
       crowdBackdrop: crowdBackdropInfo,
       stage3D: stage3DInfo,
+      worldTexts3D: worldTexts3DReports,
+      vfx3D: vfx3DReports,
       polytope4D: polytope4DInfo,
       timeSculpt,
       tactile4D: {
@@ -1813,6 +2052,7 @@ export function renderScene(ctx, sceneHostEl, state) {
       attention: attentionState,
       attentionOverlay: attentionOverlayInfo,
       textFx: textFxInfo,
+      textFxLayers: textFxLayersReports,
       sceneFx: sceneFxInfo,
       behindSubjectTextRendered: Boolean(behindSubjectInfo.rendered),
       placement: resolvedPlacement,

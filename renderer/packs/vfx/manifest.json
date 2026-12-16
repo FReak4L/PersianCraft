@@ -8,7 +8,7 @@
     },
     "text_fx": {
       "path": "renderer/engine/text_fx.mjs",
-      "sha256": "696ba050632a8e56e0dd6456bf49bda9b9563765a14dfb701799f7ef4f7ce740"
+      "sha256": "2761159b9949922a69d1d6bbff1377c0afdede878672b6f8403f4656aa6806cf"
     },
     "scene_fx": {
       "path": "renderer/engine/scene_fx.mjs",
