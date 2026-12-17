@@ -35,13 +35,14 @@ PyPI dependencies (`httpx` + Python 3.12+ stdlib only), never fabricate file pat
 or QA metrics, and leave version bumps and `CHANGELOG.md` exclusively to `release-please`.
 
 ## Locked Repo Invariants (Verify Before Any Edit)
-1. **Release-Please Ownership (`v2.1.0` released)**: `v2.1.0` is shipped on `main`; `release-please`
+1. **Release-Please Ownership (`v2.2.0` released)**: `v2.2.0` is shipped on `main`; `release-please`
    remains the sole writer of version bumps and release metadata across `persiancraft/__init__.py`,
    `.release-please-manifest.json`, and `CHANGELOG.md` (do not hand-edit version bumps or
    changelogs in feature PRs). When changing dependencies in `pyproject.toml`, keep `uv.lock`
    synchronized via `uv lock` and verify with `uv lock --check` / `uv sync --locked`.
-2. **Locked Registry Counts**: `PluginKind` = exact 9-member `StrEnum`; MCP `TOOL_NAMES` = exact 10
-   tools; `config/linter_rules.json` `"rules"` = exact 17 entries (`canonical_rule_ids` = 23).
+2. **Locked Registry Counts**: `PluginKind` = exact 9-member `StrEnum`; MCP `TOOL_NAMES` = exact 11
+   tools (including `rework_beat`); `config/linter_rules.json` `"rules"` = exact 17 entries
+   (`canonical_rule_ids` = 23).
 3. **Doc Parity**: `TIERS.md` and `persiancraft/agent_docs/tiers.md` remain byte-identical.
 4. **Subject-Agnostic Core**: `persiancraft/` and `scripts/blender_cutaway/` contain zero
    subject-specific hardcoding (all subject assets live under `projects/<slug>/`).
@@ -55,7 +56,8 @@ or QA metrics, and leave version bumps and `CHANGELOG.md` exclusively to `releas
 - **Locked Contracts, SQLite WAL & CAS**: `references/invariants.md` (`${CLAUDE_SKILL_DIR}/references/invariants.md`)
 - **Dec-2026 VideoGen Providers, WAI Ledger & SSRF**: `references/provider-contracts.md` (`${CLAUDE_SKILL_DIR}/references/provider-contracts.md`)
 - **Blender 4.3–5.3, libass 0.17.4 Captions & Gate 4 QA**: `references/blender-and-captions.md` (`${CLAUDE_SKILL_DIR}/references/blender-and-captions.md`)
-- **V6 CodeRabbit Regression Matrix (PRs #27–#37, `v2.1.0` Status)**: `references/coderabbit-regression-matrix.md` (`${CLAUDE_SKILL_DIR}/references/coderabbit-regression-matrix.md`)
+- **V6 CodeRabbit Regression Matrix (PRs #27–#37, `v2.1.0` Baseline)**: `references/coderabbit-regression-matrix.md` (`${CLAUDE_SKILL_DIR}/references/coderabbit-regression-matrix.md`)
+- **Full `v2.2.0` Docs & Capability Index**: `docs/INDEX.md` (CLI/API, Claude Ecosystem, Capabilities Catalog, Security/QA/Ops)
 
 ## Mandatory 5-Stage Execution Funnel
 1. **Read-Only Contract Discovery**: Inspect live target files/symbols, `git status`, and the
@@ -68,6 +70,7 @@ or QA metrics, and leave version bumps and `CHANGELOG.md` exclusively to `releas
 4. **Asymmetric Diff-Only Falsification Audit**: Inspect `git diff` alone (ignoring prior
    reasoning) across two axes — **Standards** (security, types, release hygiene) and **Spec**
    (missing/softened invariants) — actively trying to falsify each change.
-5. **Verbatim Gate Proof**: Run `ruff==0.17.7`, `ty==1.4.0`, `zizmor==1.33.1`, scoped (`>= 85%`) +
-   global (`>= 80%`) `pytest --cov-branch`, full `node --check`, `evals.harness`, `TIERS.md` parity,
-   and zero-`httpcore` guard; report exact commands, exit codes, and counts. Stop on any breach.
+5. **Verbatim Gate Proof**: Run `ruff==0.17.7`, `ty==1.4.0`, `zizmor==1.33.1`, `vulture==2.16`,
+   lazy CLI `-X importtime`, scoped (`>= 85%`) + global (`>= 80%`) `pytest --cov-branch`, full
+   `node --check`, `evals.harness`, `TIERS.md` parity, and zero-`httpcore` guard; report exact
+   commands, exit codes, and counts. Stop on any breach.
